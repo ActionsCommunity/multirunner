@@ -4,7 +4,7 @@
     "linux_base": {
       "repository": "mcr.microsoft.com/dotnet/runtime-deps",
       "tag": "10.0-noble",
-      "digest": "sha256:fabe6d8f15c430642a1f92ba0b8d58ff81370cd34c39a182164ad13ba136d38f"
+      "digest": "sha256:e6702e45635272155c2aa35568bcbdb975595c0afa73e2656a973d0a87703282"
     },
     "windows_base": {
       "repository": "mcr.microsoft.com/windows/servercore",
@@ -18,9 +18,9 @@
       "windows_x64_sha256": "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc"
     },
     "mingit": {
-      "version": "2.56.1.windows.1",
-      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-64-bit.zip",
-      "sha256": "4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd"
+      "version": "2.56.1.windows.2",
+      "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+      "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"
     },
     "powershell": {
       "version": "7.7.0",
@@ -109,7 +109,7 @@
   },
   "rust": {
     "channel": "stable",
-    "version": "1.100.0",
+    "version": "1.100.1",
     "rustup_version": "1.29.3",
     "rustup_x64_sha256": "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
     "rustup_arm64_sha256": "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
