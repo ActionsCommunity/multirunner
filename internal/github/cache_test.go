@@ -304,7 +304,7 @@ func TestETagTransport_BoundedLRUEviction(t *testing.T) {
 
 func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	now := t0
+	now := t0.Add(10 * time.Second)
 
 	type runState struct {
 		id        int64
@@ -431,6 +431,7 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 
 	// Poll 3 (run 101 UpdatedAt advances and gains a second queued job; run 102 unchanged):
 	// Only run 101 re-fetches jobs; run 102 stays a job-cache hit.
+	now = t0.Add(65 * time.Second)
 	mu.Lock()
 	runsETag = `"runs-v2"`
 	runs[101].updatedAt = t0.Add(time.Minute)
@@ -509,6 +510,96 @@ func TestQueuedWorkflowJobs_ETagAndJobListCaching(t *testing.T) {
 	c.jobCache.mu.Unlock()
 	if stillCached {
 		t.Fatal("completed run 102 was not pruned from jobCache")
+	}
+}
+
+func TestQueuedWorkflowJobs_SameSecondUpdateNotCached(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := t0.Add(500 * time.Millisecond)
+
+	var (
+		mu       sync.Mutex
+		jobsETag = `"jobs-v1"`
+		jobs     = []map[string]any{{"status": "queued", "labels": []string{"self-hosted", "linux"}}}
+		jobCalls int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/repos/octo/hello/actions/runs":
+			if r.URL.Query().Get("status") != "in_progress" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{{
+					"id":               101,
+					"status":           "in_progress",
+					"updated_at":       t0.Format(time.RFC3339),
+					"path":             ".github/workflows/ci.yml",
+					"event":            "push",
+					"head_branch":      "main",
+					"triggering_actor": map[string]any{"login": "octocat"},
+				}},
+			})
+		case "/repos/octo/hello/actions/runs/101/jobs":
+			jobCalls++
+			if r.Header.Get("If-None-Match") == jobsETag {
+				w.Header().Set("ETag", jobsETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", jobsETag)
+			_ = json.NewEncoder(w).Encode(map[string]any{"jobs": jobs})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := newETagTestClient(t, srv, config.ScopeRepo, "octo", "hello")
+	c.jobCache.now = func() time.Time { return now }
+
+	// Poll 1 inside the same-second window as updated_at: must not be cached in jobCache.
+	got1, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("poll 1: %v", err)
+	}
+	if len(got1) != 1 || got1[0].Labels[1] != "linux" {
+		t.Fatalf("poll 1 jobs = %#v", got1)
+	}
+
+	// Job transitions within the same timestamp second without changing run updated_at/status.
+	mu.Lock()
+	jobsETag = `"jobs-v2"`
+	jobs = []map[string]any{{"status": "queued", "labels": []string{"self-hosted", "windows"}}}
+	mu.Unlock()
+
+	now = t0.Add(5 * time.Second)
+	got2, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("poll 2: %v", err)
+	}
+	if len(got2) != 1 || got2[0].Labels[1] != "windows" {
+		t.Fatalf("poll 2 jobs = %#v, want updated windows label", got2)
+	}
+
+	// Now that updated_at is settled (>2s old), poll 3 serves from jobCache with 0 job HTTP calls.
+	now = t0.Add(15 * time.Second)
+	got3, err := c.QueuedWorkflowJobs(context.Background())
+	if err != nil {
+		t.Fatalf("poll 3: %v", err)
+	}
+	if len(got3) != 1 || got3[0].Labels[1] != "windows" {
+		t.Fatalf("poll 3 jobs = %#v", got3)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if jobCalls != 2 {
+		t.Fatalf("jobCalls = %d, want 2 (poll 1 + poll 2 revalidation, poll 3 cache hit)", jobCalls)
 	}
 }
 

@@ -17,8 +17,9 @@ const (
 	defaultETagMaxBodyBytes  = 4 << 20  // 4 MiB per cached response
 	defaultETagMaxTotalBytes = 32 << 20 // 32 MiB total across cached responses
 
-	defaultJobCacheTTL        = 5 * time.Minute
-	defaultJobCacheMaxEntries = 1024
+	defaultJobCacheTTL          = 60 * time.Second
+	defaultJobCacheSettleWindow = 2 * time.Second
+	defaultJobCacheMaxEntries   = 1024
 )
 
 type etagCacheEntry struct {
@@ -440,6 +441,12 @@ func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labe
 	if updatedAt.IsZero() {
 		return
 	}
+	// Avoid caching within the same 1-second RFC3339 window as run.UpdatedAt so
+	// rapid job transitions sharing that timestamp are revalidated on the next poll.
+	now := c.nowTime()
+	if now.Sub(updatedAt) < defaultJobCacheSettleWindow {
+		return
+	}
 	cloned := cloneLabelSets(labels)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -451,7 +458,7 @@ func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labe
 		runID:     runID,
 		updatedAt: updatedAt,
 		status:    status,
-		expiresAt: c.nowTime().Add(c.entryTTL()),
+		expiresAt: now.Add(c.entryTTL()),
 		labels:    cloned,
 	}
 	if existing, ok := c.entries[runID]; ok {
