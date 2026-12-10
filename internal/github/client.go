@@ -22,10 +22,11 @@ import (
 
 // Client talks to GitHub for a single configured scope.
 type Client struct {
-	gh    *github.Client
-	scope config.Scope
-	owner string // org name, repo owner, or enterprise slug
-	repo  string // only for repo scope
+	gh       *github.Client
+	scope    config.Scope
+	owner    string // org name, repo owner, or enterprise slug
+	repo     string // only for repo scope
+	jobCache jobListCache
 }
 
 // JITConfigRequest is the input for generate-jitconfig.
@@ -73,33 +74,32 @@ func authHTTPClient(ctx context.Context, gh config.GitHub, auth config.Auth) (*h
 		return nil, err
 	}
 
-	if auth.PAT != "" {
-		return &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: &patTransport{token: auth.PAT, base: http.DefaultTransport, origin: origin},
-		}, nil
-	}
-
-	if auth.IsDeviceApp() {
+	var base http.RoundTripper
+	switch {
+	case auth.PAT != "":
+		base = &patTransport{token: auth.PAT, base: http.DefaultTransport, origin: origin}
+	case auth.IsDeviceApp():
 		tr, err := newDeviceTransport(gh, auth, origin)
 		if err != nil {
 			return nil, err
 		}
-		return &http.Client{Timeout: 30 * time.Second, Transport: tr}, nil
+		base = tr
+	default:
+		apiBase := "https://api.github.com/"
+		if !isDotCom(gh.URL) {
+			apiBase = strings.TrimRight(gh.URL, "/") + "/api/v3/"
+		}
+		itr, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, auth.AppID, auth.InstallationID, auth.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("github app key: %w", err)
+		}
+		itr.BaseURL = strings.TrimRight(apiBase, "/")
+		base = &originTransport{base: itr, origin: origin}
 	}
 
-	apiBase := "https://api.github.com/"
-	if !isDotCom(gh.URL) {
-		apiBase = strings.TrimRight(gh.URL, "/") + "/api/v3/"
-	}
-	itr, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, auth.AppID, auth.InstallationID, auth.PrivateKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("github app key: %w", err)
-	}
-	itr.BaseURL = strings.TrimRight(apiBase, "/")
 	return &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: &originTransport{base: itr, origin: origin},
+		Transport: newETagTransport(base, origin),
 	}, nil
 }
 
@@ -329,6 +329,7 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 			opts.Page = resp.NextPage
 		}
 	}
+	c.jobCache.prune(seen)
 	var queued []QueuedJob
 	for _, runID := range runIDs {
 		jobs, err := c.queuedJobsForRun(ctx, runsByID[runID])
@@ -389,11 +390,18 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		return nil, fmt.Errorf("queued workflow run is nil")
 	}
 	runID := run.GetID()
+	updatedAt := run.GetUpdatedAt().Time
+	status := run.GetStatus()
+
+	if cachedLabels, ok := c.jobCache.get(runID, updatedAt, status); ok {
+		return buildQueuedJobs(run, cachedLabels), nil
+	}
+
 	opts := &github.ListWorkflowJobsOptions{
 		Filter:      "latest",
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-	var queued []QueuedJob
+	var queuedLabels [][]string
 	for {
 		jobs, resp, err := c.gh.Actions.ListWorkflowJobs(ctx, c.owner, c.repo, runID, opts)
 		if err != nil {
@@ -401,9 +409,7 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		}
 		for _, job := range jobs.Jobs {
 			if job.GetStatus() == "queued" {
-				item := queuedJobMetadata(run)
-				item.Labels = append([]string(nil), job.Labels...)
-				queued = append(queued, item)
+				queuedLabels = append(queuedLabels, append([]string(nil), job.Labels...))
 			}
 		}
 		if resp.NextPage == 0 {
@@ -411,7 +417,22 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		}
 		opts.Page = resp.NextPage
 	}
-	return queued, nil
+	c.jobCache.put(runID, updatedAt, status, queuedLabels)
+	return buildQueuedJobs(run, queuedLabels), nil
+}
+
+func buildQueuedJobs(run *github.WorkflowRun, labelSets [][]string) []QueuedJob {
+	if len(labelSets) == 0 {
+		return nil
+	}
+	base := queuedJobMetadata(run)
+	queued := make([]QueuedJob, len(labelSets))
+	for i, labels := range labelSets {
+		item := base
+		item.Labels = append([]string(nil), labels...)
+		queued[i] = item
+	}
+	return queued
 }
 
 func queuedJobMetadata(run *github.WorkflowRun) QueuedJob {
