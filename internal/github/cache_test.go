@@ -142,6 +142,54 @@ func TestETagTransport_ConditionalGetAnd304Hit(t *testing.T) {
 	}
 }
 
+func TestETagTransport_304OverlaysAndPersistsLinkHeader(t *testing.T) {
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := call.Add(1)
+		w.Header().Set("ETag", `W/"same"`)
+		switch n {
+		case 1:
+			w.Header().Set("Link", `<https://example.invalid/page=2>; rel="next"`)
+			_, _ = io.WriteString(w, `{"items":[1]}`)
+		case 2:
+			// 304 with updated Link header and unchanged ETag.
+			w.Header().Set("Link", `<https://example.invalid/page=3>; rel="next"`)
+			w.WriteHeader(http.StatusNotModified)
+		case 3:
+			// Subsequent 304 omitting Link must retain the persisted updated Link.
+			w.WriteHeader(http.StatusNotModified)
+		}
+	}))
+	defer srv.Close()
+
+	tr := newETagTransport(http.DefaultTransport, originOf(t, srv.URL))
+	client := &http.Client{Transport: tr}
+
+	getLink := func() string {
+		t.Helper()
+		resp, err := client.Get(srv.URL + "/paged")
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		return resp.Header.Get("Link")
+	}
+
+	if got := getLink(); got != `<https://example.invalid/page=2>; rel="next"` {
+		t.Fatalf("call 1 Link = %q", got)
+	}
+	if got := getLink(); got != `<https://example.invalid/page=3>; rel="next"` {
+		t.Fatalf("call 2 Link = %q, want updated page=3 link from 304", got)
+	}
+	if got := getLink(); got != `<https://example.invalid/page=3>; rel="next"` {
+		t.Fatalf("call 3 Link = %q, want persisted page=3 link on subsequent 304", got)
+	}
+}
+
 func TestETagTransport_InvalidationAndBypass(t *testing.T) {
 	var mode atomic.Int32 // 0=200+etag, 1=200 no etag, 2=404, 3=oversized
 	var lastIfNone atomic.Value

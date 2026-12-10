@@ -123,16 +123,18 @@ func (t *etagTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		updated := cached
 		if cacheControlHas(resp.Header.Values("Cache-Control"), "no-store") {
 			t.delete(key)
-		} else if newETag := strings.TrimSpace(resp.Header.Get("ETag")); newETag != "" && newETag != cached.etag {
+		} else {
+			etag := cached.etag
+			if newETag := strings.TrimSpace(resp.Header.Get("ETag")); newETag != "" {
+				etag = newETag
+			}
 			updated = &etagCacheEntry{
 				key:    cached.key,
-				etag:   newETag,
+				etag:   etag,
 				header: merged.Clone(),
 				body:   cached.body,
 			}
 			t.replaceIfMatch(cached, updated)
-		} else {
-			t.putIfAbsent(cached)
 		}
 
 		return &http.Response{
@@ -251,24 +253,6 @@ func (t *etagTransport) replaceIfMatch(expected, replacement *etagCacheEntry) {
 	t.evictLocked()
 }
 
-func (t *etagTransport) putIfAbsent(entry *etagCacheEntry) {
-	size := int64(len(entry.body))
-	if size > t.maxBodyBytes || size > t.maxTotalBytes {
-		return
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if existing, ok := t.entries[entry.key]; ok {
-		t.lru.MoveToFront(existing)
-		return
-	}
-	elem := t.lru.PushFront(entry)
-	t.entries[entry.key] = elem
-	t.totalBytes += size
-	t.evictLocked()
-}
-
 func (t *etagTransport) delete(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -360,7 +344,7 @@ func shouldOverlay304Header(canonicalKey string) bool {
 		return true
 	}
 	switch canonicalKey {
-	case "Date", "Etag", "Cache-Control", "Expires", "Vary",
+	case "Date", "Etag", "Cache-Control", "Expires", "Vary", "Link",
 		"Last-Modified", "Retry-After", "X-Poll-Interval", "X-Github-Request-Id":
 		return true
 	default:
