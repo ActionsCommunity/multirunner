@@ -2,6 +2,7 @@ package scaleset
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 )
@@ -23,7 +24,12 @@ func (l *Launcher) reconcilePeriodically(ctx context.Context) {
 		case <-ticker.C:
 			reconciled, err := l.Reconcile(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
+				var cleanupErr runnerCleanupError
+				switch {
+				case ctx.Err() != nil:
+				case errors.As(err, &cleanupErr):
+					l.opts.Logger.Warn("periodic runner cleanup incomplete, will retry", slog.Any("error", err))
+				default:
 					l.opts.Logger.Error("periodic runner reconciliation failed", slog.Any("error", err))
 				}
 				continue

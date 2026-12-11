@@ -609,8 +609,18 @@ func (l *Launcher) reconcile(ctx context.Context) (int, error) {
 		}
 		reconciled++
 	}
-	return reconciled, errors.Join(errs...)
+	if len(errs) > 0 {
+		return reconciled, runnerCleanupError{errors.Join(errs...)}
+	}
+	return reconciled, nil
 }
+
+// runnerCleanupError reports that individual owned runners could not be cleaned
+// up. Their backend records are kept, so a later reconcile pass retries them.
+type runnerCleanupError struct{ err error }
+
+func (e runnerCleanupError) Error() string { return e.err.Error() }
+func (e runnerCleanupError) Unwrap() error { return e.err }
 
 func shortID() (string, error) {
 	var b [8]byte
