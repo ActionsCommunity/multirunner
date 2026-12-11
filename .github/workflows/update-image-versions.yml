@@ -51,8 +51,10 @@ jobs:
           git push --force-with-lease origin "HEAD:refs/heads/$branch"
 
           # GITHUB_TOKEN pushes do not emit a pull_request run. Dispatch the
-          # complete Linux, ARM64, and Windows image validation explicitly.
+          # complete Linux, ARM64, and Windows image validation explicitly, plus
+          # the unit tests that assert on the pinned versions.
           gh workflow run image-build-check.yml --ref "$branch"
+          gh workflow run test.yml --ref "$branch"
 
           # shellcheck disable=SC2016 # Markdown backticks must remain literal.
           body='Automated consolidated refresh of runner image dependencies, vendor checksums, base-image digests, and the matching QEMU golden-image pins. See `images/versions.json` for the complete inventory and support dates. New Node LTS lines are added automatically; if a newly supported .NET channel appears under `unassigned_supported_channels`, the image check reports it and requires an explicit target assignment.'
