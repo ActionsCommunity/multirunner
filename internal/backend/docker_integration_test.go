@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/client"
 )
 
 const dockerIntegrationImage = "alpine:3.24@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b"
@@ -81,23 +81,28 @@ func TestDockerLinuxContainerControls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launchConfigs: %v", err)
 	}
-	created, err := be.cli.ContainerCreate(ctx, containerConfig, hostConfig, nil, nil, req.Name)
+	created, err := be.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:     containerConfig,
+		HostConfig: hostConfig,
+		Name:       req.Name,
+	})
 	if err != nil {
 		t.Fatalf("ContainerCreate: %v", err)
 	}
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		err := be.cli.ContainerRemove(cleanupCtx, created.ID, container.RemoveOptions{Force: true})
-		if err != nil && !client.IsErrNotFound(err) {
+		_, err := be.cli.ContainerRemove(cleanupCtx, created.ID, client.ContainerRemoveOptions{Force: true})
+		if err != nil && !cerrdefs.IsNotFound(err) {
 			t.Errorf("ContainerRemove(%s): %v", created.ID, err)
 		}
 	})
 
-	inspected, err := be.cli.ContainerInspect(ctx, created.ID)
+	inspectResult, err := be.cli.ContainerInspect(ctx, created.ID, client.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatalf("ContainerInspect: %v", err)
 	}
+	inspected := inspectResult.Container
 	if inspected.HostConfig == nil {
 		t.Fatal("ContainerInspect returned no host configuration")
 	}
@@ -111,7 +116,11 @@ func TestDockerLinuxContainerControls(t *testing.T) {
 	if resources.MemorySwap != settings.MemorySwapBytes {
 		t.Errorf("MemorySwap = %d, want %d", resources.MemorySwap, settings.MemorySwapBytes)
 	}
-	if !slices.Equal(inspected.HostConfig.DNS, settings.DNS) {
-		t.Errorf("DNS = %v, want %v", inspected.HostConfig.DNS, settings.DNS)
+	gotDNS := make([]string, 0, len(inspected.HostConfig.DNS))
+	for _, addr := range inspected.HostConfig.DNS {
+		gotDNS = append(gotDNS, addr.String())
+	}
+	if !slices.Equal(gotDNS, settings.DNS) {
+		t.Errorf("DNS = %v, want %v", gotDNS, settings.DNS)
 	}
 }
