@@ -76,8 +76,10 @@ func TestPingDoesNotCreateDirectories(t *testing.T) {
 
 type identityErrorProcessOps struct{ err error }
 
-func (p identityErrorProcessOps) start(*exec.Cmd) (processGroup, error) { return nil, p.err }
-func (identityErrorProcessOps) alive(int) (bool, error)                 { return true, nil }
+func (p identityErrorProcessOps) start(*exec.Cmd) (processGroup, processIdentity, error) {
+	return nil, processIdentity{}, p.err
+}
+func (identityErrorProcessOps) alive(int) (bool, error) { return true, nil }
 func (p identityErrorProcessOps) identify(int) (processIdentity, bool, error) {
 	return processIdentity{}, false, p.err
 }

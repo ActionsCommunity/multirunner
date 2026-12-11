@@ -84,8 +84,10 @@ type processIdentity struct {
 
 // processOps is the platform process control the backend needs; tests replace it.
 type processOps interface {
-	// start starts cmd so that kill() terminates its whole process tree.
-	start(cmd *exec.Cmd) (processGroup, error)
+	// start starts cmd so that kill() terminates its whole process tree, and
+	// returns the identity captured before cmd could run, so a runner that
+	// exits immediately is still identified.
+	start(cmd *exec.Cmd) (processGroup, processIdentity, error)
 	alive(pid int) (bool, error)
 	// identify identifies a running process across PID reuse without opening it.
 	identify(pid int) (id processIdentity, found bool, err error)
@@ -355,7 +357,7 @@ func (b *Backend) Launch(ctx context.Context, req backend.LaunchRequest) (backen
 	cmd.Env = hostEnv(os.Environ(), req.Env, b.opt.StripEnvNames, b.opt.StripEnvValues)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	group, err := b.proc.start(cmd)
+	group, identity, err := b.proc.start(cmd)
 	if err != nil {
 		_ = logFile.Close()
 		if cmd.Process != nil {
@@ -369,19 +371,9 @@ func (b *Backend) Launch(ctx context.Context, req backend.LaunchRequest) (backen
 	record.PID = cmd.Process.Pid
 	// Recovery only kills a PID whose start time and image name still match, so
 	// a runner without a known identity is not allowed to run at all.
-	identity, found, err := b.proc.identify(record.PID)
-	if err == nil && !found {
-		err = errors.New("process is not in the system process table")
-	}
-	if err == nil && (identity.startTime == 0 || identity.imageName == "") {
-		err = errors.New("process identity is incomplete")
-	}
-	if err == nil {
-		record.StartTime = identity.startTime
-		record.ImageName = identity.imageName
-		err = writeRunnerRecord(recordPath, record)
-	}
-	if err != nil {
+	record.StartTime = identity.startTime
+	record.ImageName = identity.imageName
+	if err := writeRunnerRecord(recordPath, record); err != nil {
 		_ = group.kill()
 		_ = cmd.Wait()
 		_ = group.close()
