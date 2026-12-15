@@ -5,7 +5,7 @@
 # default below is the "minimal" tier built on the .NET runtime deps base.
 
 # Generated from images/versions.json by go run ./cmd/update-image-versions.
-ARG BASE=mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:fabe6d8f15c430642a1f92ba0b8d58ff81370cd34c39a182164ad13ba136d38f
+ARG BASE=mcr.microsoft.com/dotnet/runtime-deps:10.0-noble@sha256:4be5cb9e00f222e35856da225ce080202eb467b09269ec49445ee9cc5ed13a2c
 
 FROM ${BASE} AS build
 # TARGETARCH is supplied automatically by buildx (amd64|arm64); map it to the
