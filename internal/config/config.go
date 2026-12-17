@@ -1177,8 +1177,8 @@ func checkSeccompProfile(data []byte) error {
 	}
 	if raw, ok := profile["syscalls"]; ok {
 		var rules []json.RawMessage
-		if err := json.Unmarshal(raw, &rules); err != nil {
-			return fmt.Errorf("syscalls must be an array")
+		if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
+			return fmt.Errorf("syscalls must be an array when present")
 		}
 	}
 	return nil

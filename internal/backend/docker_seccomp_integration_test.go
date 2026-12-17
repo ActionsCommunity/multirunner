@@ -136,6 +136,38 @@ func TestDockerLinuxSeccompProfileIsEnforced(t *testing.T) {
 	}
 }
 
+func createAndStartWithProfile(t *testing.T, be *dockerBackend, name, profile string) (string, error) {
+	t.Helper()
+	req := LaunchRequest{
+		Name:      name,
+		Image:     dockerIntegrationImage,
+		Container: ContainerSettings{SeccompProfile: profile},
+	}
+	cfg, host, err := be.launchConfigs(req)
+	if err != nil {
+		t.Fatalf("launchConfigs: %v", err)
+	}
+	cfg.Cmd = []string{"true"}
+	host.AutoRemove = false
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	created, err := be.cli.ContainerCreate(ctx, cfg, host, nil, nil, name)
+	if err != nil {
+		return "", fmt.Errorf("create: %w", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanupCancel()
+		if err := be.cli.ContainerRemove(cleanupCtx, created.ID, container.RemoveOptions{Force: true}); err != nil && !client.IsErrNotFound(err) {
+			t.Errorf("ContainerRemove(%s): %v", created.ID, err)
+		}
+	})
+	if err := be.cli.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+		return created.ID, fmt.Errorf("start: %w", err)
+	}
+	return created.ID, nil
+}
+
 func TestDockerDaemonRejectsUnknownSeccompAction(t *testing.T) {
 	be := dockerIntegrationBackend(t)
 	requireLinuxDaemon(t, be)
@@ -144,26 +176,27 @@ func TestDockerDaemonRejectsUnknownSeccompAction(t *testing.T) {
 	if err := be.EnsureImage(ctx, dockerIntegrationImage); err != nil {
 		t.Fatalf("EnsureImage: %v", err)
 	}
-	req := LaunchRequest{
-		Name:      fmt.Sprintf("multirunner-badaction-%d", time.Now().UnixNano()),
-		Image:     dockerIntegrationImage,
-		Container: ContainerSettings{SeccompProfile: `{"defaultAction":"SCMP_ACT_NOT_A_REAL_ACTION"}`},
-	}
-	cfg, host, err := be.launchConfigs(req)
-	if err != nil {
-		t.Fatalf("launchConfigs: %v", err)
-	}
-	cfg.Cmd = []string{"true"}
-	host.AutoRemove = false
-	created, err := be.cli.ContainerCreate(ctx, cfg, host, nil, nil, req.Name)
-	if err == nil {
-		t.Cleanup(func() {
-			_ = be.cli.ContainerRemove(context.Background(), created.ID, container.RemoveOptions{Force: true})
-		})
-		err = be.cli.ContainerStart(ctx, created.ID, container.StartOptions{})
-	}
+	const action = "SCMP_ACT_NOT_A_REAL_ACTION"
+	stamp := time.Now().UnixNano()
+
+	_, err := createAndStartWithProfile(t, be, fmt.Sprintf("multirunner-badaction-%d", stamp),
+		`{"defaultAction":"`+action+`"}`)
 	if err == nil {
 		t.Fatal("daemon accepted an unknown seccomp action; Multirunner's structural check must not be the only guard")
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "seccomp") || (!strings.Contains(msg, strings.ToLower(action)) && !strings.Contains(msg, "not a valid action")) {
+		t.Fatalf("start failed, but not because of the seccomp action: %v", err)
+	}
+
+	id, err := createAndStartWithProfile(t, be, fmt.Sprintf("multirunner-validaction-%d", stamp),
+		`{"defaultAction":"SCMP_ACT_ALLOW"}`)
+	if err != nil {
+		t.Fatalf("control profile with a valid action failed to start, so the earlier failure cannot be attributed to the action: %v", err)
+	}
+	status, _, stderr := runAndCollect(t, be, id)
+	if status != 0 {
+		t.Fatalf("control container exit = %d, want 0; stderr:\n%s", status, stderr)
 	}
 }
 

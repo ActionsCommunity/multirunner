@@ -140,16 +140,19 @@ which lets an embedded cache be reached from a Linux container. See
 ### Chromium sandbox: seccomp profile and shared memory
 
 Headless Chromium starts its namespace sandbox with `clone` and `unshare` calls.
-Docker's default seccomp profile blocks them, so a job that runs Chromium, for
-example through Playwright, fails with:
+In the reproduction that motivated this feature, Docker's default seccomp
+profile refused them, so a job that ran Chromium, for example through
+Playwright, failed with:
 
 ```text
 Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted
 Zygote process exited prematurely with exit code 82
 ```
 
-The process then exits with status 134. Multirunner never changes Docker's
-default profile. Each pool can name its own profile:
+The process then exited with status 134. The same message can also come from
+AppArmor, the kernel, or the runtime. Use [Diagnosing namespace failures](#diagnosing-namespace-failures)
+before changing the profile. Multirunner never changes Docker's default profile.
+Each pool can name its own profile:
 
 ```yaml
 pools:
@@ -201,16 +204,28 @@ Chromium bus error.
   no later rule restricts, and a rule can still deny a specific syscall. Review
   the rules, not only the default. Loosening the default is the dangerous change.
 - Multirunner checks only the structure of the file: a regular file, at most 1
-  MiB, a JSON object whose `defaultAction` is a `SCMP_ACT_*` name, and an array
-  `syscalls` when present. It does not judge the rules. Action names are
+  MiB, a JSON object whose `defaultAction` is a `SCMP_ACT_*` name, and a `syscalls`
+  value that is an array when the key is present. An explicit `"syscalls": null`
+  is rejected; omit the key instead. It does not judge the rules. Action names are
   validated by the daemon when the container is created or started, so a name
   the daemon does not know fails that launch with the daemon's error.
 - The official Playwright profile is
   [`utils/docker/seccomp_profile.json`](https://github.com/microsoft/playwright/blob/main/utils/docker/seccomp_profile.json).
-  It uses `SCMP_ACT_ERRNO` as its default, allows 393 syscall names through
+  It uses `SCMP_ACT_ERRNO` as its default, allows a list of syscalls through
   `SCMP_ACT_ALLOW` rules, and adds user-namespace permissions to Docker's default
   profile. It is an example for your own copy, not a Multirunner default. Review
   it before use, and re-check it when you upgrade Docker or Chromium.
+- Risk scope, by level:
+  - **Container.** A profile that allows more syscalls, or that is applied
+    with `SCMP_ACT_ALLOW` as its default, widens what one job's processes may
+    do inside their own container. Namespaces and capabilities still limit
+    them.
+  - **Pool.** Every job on the pool gets the same profile, so one loose profile
+    affects all jobs that the pool's runners accept. Use a separate pool for
+    jobs that need a different profile.
+  - **Host.** A profile does not protect the host from a container that also
+    has a privileged setting, a mounted Docker socket, or host namespaces. The
+    profile is one layer among several, not a boundary by itself.
 - Store the file where only administrators can write it.
 - Do not work around a namespace failure with `--privileged`, `--no-sandbox`,
   `seccomp=unconfined`, `CAP_SYS_ADMIN`, a global daemon change, or a mounted

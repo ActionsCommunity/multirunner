@@ -22,11 +22,12 @@ func TestSeccompActionNameIsStructuralNotClosedList(t *testing.T) {
 
 func TestSeccompProfileRejectsMalformedStructure(t *testing.T) {
 	cases := map[string]string{
-		"lowercase action name": `{"defaultAction":"scmp_act_errno"}`,
-		"bare prefix":           `{"defaultAction":"SCMP_ACT_"}`,
-		"numeric action":        `{"defaultAction":1}`,
-		"null profile":          `null`,
-		"syscalls not an array": `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":{}}`,
+		"lowercase action name":  `{"defaultAction":"scmp_act_errno"}`,
+		"bare prefix":            `{"defaultAction":"SCMP_ACT_"}`,
+		"numeric action":         `{"defaultAction":1}`,
+		"null profile":           `null`,
+		"syscalls not an array":  `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":{}}`,
+		"syscalls explicit null": `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":null}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -106,5 +107,16 @@ func TestSeccompProfileRevalidationClearsStaleContents(t *testing.T) {
 	}
 	if got := c.Pools[0].Docker.SeccompProfileJSON(); got != "" {
 		t.Errorf("failed validation left contents %q behind", got)
+	}
+}
+
+func TestSeccompProfileAcceptsOmittedSyscalls(t *testing.T) {
+	path := writeSeccompProfile(t, `{"defaultAction":"SCMP_ACT_ERRNO"}`)
+	c, err := Load(writeConfig(t, seccompConfig(path)))
+	if err != nil {
+		t.Fatalf("Load rejected a profile that omits syscalls: %v", err)
+	}
+	if c.Pools[0].Docker.SeccompProfileJSON() == "" {
+		t.Fatal("profile contents were not loaded")
 	}
 }
