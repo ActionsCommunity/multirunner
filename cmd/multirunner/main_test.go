@@ -57,10 +57,10 @@ func TestNormalizedContainerSettings(t *testing.T) {
 		MemorySwapBytes: 8_589_934_592,
 		DNS:             []string{"1.1.1.1", "2001:db8::1"},
 	}
-	if got := normalizedContainerSettings(configured); !reflect.DeepEqual(got, want) {
+	if got := normalizedContainerSettings(config.Pool{Container: configured}); !reflect.DeepEqual(got, want) {
 		t.Errorf("normalized settings = %+v, want %+v", got, want)
 	}
-	if got := normalizedContainerSettings(config.ContainerConfig{}); !reflect.DeepEqual(got, backend.ContainerSettings{}) {
+	if got := normalizedContainerSettings(config.Pool{}); !reflect.DeepEqual(got, backend.ContainerSettings{}) {
 		t.Errorf("omitted settings = %+v, want zero value", got)
 	}
 }

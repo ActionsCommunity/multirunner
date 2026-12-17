@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -266,6 +267,7 @@ type ContainerConfig struct {
 	CPUs         CPUCount  `yaml:"cpus"`
 	MemoryMB     Mebibytes `yaml:"memory_mb"`
 	MemorySwapMB Mebibytes `yaml:"memory_swap_mb"`
+	ShmSizeMB    Mebibytes `yaml:"shm_size_mb"`
 	DNS          []string  `yaml:"dns"`
 }
 
@@ -310,8 +312,11 @@ func (c ContainerConfig) MemoryBytes() int64 { return int64(c.MemoryMB) * bytesP
 // MemorySwapBytes returns the normalized total memory plus swap limit.
 func (c ContainerConfig) MemorySwapBytes() int64 { return int64(c.MemorySwapMB) * bytesPerMiB }
 
+// ShmSizeBytes returns the normalized /dev/shm size; zero keeps Docker's default.
+func (c ContainerConfig) ShmSizeBytes() int64 { return int64(c.ShmSizeMB) * bytesPerMiB }
+
 func (c ContainerConfig) configured() bool {
-	return c.CPUs != 0 || c.MemoryMB != 0 || c.MemorySwapMB != 0 || len(c.DNS) != 0
+	return c.CPUs != 0 || c.MemoryMB != 0 || c.MemorySwapMB != 0 || c.ShmSizeMB != 0 || len(c.DNS) != 0
 }
 
 // publishedFlavors lists the per-OS image flavors CI builds and pushes as tags
@@ -477,7 +482,13 @@ type Docker struct {
 	ShareWorkspace bool      `yaml:"share_workspace"`
 	Isolation      string    `yaml:"isolation"`    // process | hyperv | auto (default, windows)
 	WindowsDinD    string    `yaml:"windows_dind"` // off | host-pipe | hyperv
+	SeccompProfile string    `yaml:"seccomp_profile"`
+	seccompJSON    string
 }
+
+// SeccompProfileJSON returns the validated contents of SeccompProfile, read when
+// the configuration was loaded. It is empty when no profile is configured.
+func (d Docker) SeccompProfileJSON() string { return d.seccompJSON }
 
 // DockerTLS configures mutual-TLS client authentication for a Docker endpoint.
 type DockerTLS struct {
@@ -917,6 +928,9 @@ func (c *Config) Validate() error {
 		if err := validateContainerConfig(p); err != nil {
 			return err
 		}
+		if err := validateSeccompProfile(p); err != nil {
+			return err
+		}
 		if c.Provisioning.IsScaleset() && p.ScaleSet == "" {
 			// Without this the pool would start, hold a session against nothing,
 			// and never receive an assignment. Fail at startup instead.
@@ -1086,6 +1100,30 @@ func windowsPathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+`\`) || strings.HasPrefix(b, a+`\`)
 }
 
+func validateSeccompProfile(p *Pool) error {
+	path := p.Docker.SeccompProfile
+	if path == "" {
+		return nil
+	}
+	if p.OS != "linux" || (p.Backend != "" && p.Backend != "docker") {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile requires the Linux Docker backend", p.Name)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile: read %s: %w", p.Name, path, err)
+	}
+	var profile map[string]json.RawMessage
+	if err := json.Unmarshal(data, &profile); err != nil {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: not a JSON object: %w", p.Name, path, err)
+	}
+	var action string
+	if err := json.Unmarshal(profile["defaultAction"], &action); err != nil || action == "" {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: defaultAction must be a non-empty string", p.Name, path)
+	}
+	p.Docker.seccompJSON = string(data)
+	return nil
+}
+
 func validateContainerConfig(p *Pool) error {
 	cfg := p.Container
 	switch {
@@ -1105,6 +1143,12 @@ func validateContainerConfig(p *Pool) error {
 		return fmt.Errorf("pools[%q].container.memory_swap_mb requires memory_mb", p.Name)
 	case cfg.MemorySwapMB != 0 && cfg.MemorySwapMB < cfg.MemoryMB:
 		return fmt.Errorf("pools[%q].container.memory_swap_mb must be >= memory_mb", p.Name)
+	case cfg.ShmSizeMB < 0:
+		return fmt.Errorf("pools[%q].container.shm_size_mb must be >= 0", p.Name)
+	case int64(cfg.ShmSizeMB) > maxMemoryMiB:
+		return fmt.Errorf("pools[%q].container.shm_size_mb overflows bytes", p.Name)
+	case cfg.ShmSizeMB != 0 && (p.OS != "linux" || (p.Backend != "" && p.Backend != "docker")):
+		return fmt.Errorf("pools[%q].container.shm_size_mb requires the Linux Docker backend", p.Name)
 	case p.Backend == "qemu" && cfg.configured():
 		return fmt.Errorf("pools[%q].container settings are unsupported for backend=qemu; use qemu.cpus and qemu.mem_mb", p.Name)
 	case p.OS == "windows" && cfg.MemorySwapMB != 0:

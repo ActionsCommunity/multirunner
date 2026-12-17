@@ -831,7 +831,7 @@ func runOrchestrator(ctx context.Context, configPath string, interactive, instal
 			image:     image,
 			env:       env,
 			mounts:    mounts,
-			container: normalizedContainerSettings(pc.Container),
+			container: normalizedContainerSettings(pc),
 		})
 		logger.Info("pool ready", "name", pc.Name, "os", pc.OS, "size", pc.Size, "image", image,
 			"dind", pc.Docker.EnableDinD, "tool_cache", pc.ToolCache.Mode, "mounts", len(mounts))
