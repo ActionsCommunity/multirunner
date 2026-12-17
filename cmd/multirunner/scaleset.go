@@ -26,12 +26,14 @@ type scaleSetPool struct {
 
 type scaleSetStateReporter func(string, scalesetmode.SessionAvailability)
 
-func normalizedContainerSettings(cfg config.ContainerConfig) backend.ContainerSettings {
+func normalizedContainerSettings(p config.Pool) backend.ContainerSettings {
 	return backend.ContainerSettings{
-		CPUCount:        int64(cfg.CPUs),
-		MemoryBytes:     cfg.MemoryBytes(),
-		MemorySwapBytes: cfg.MemorySwapBytes(),
-		DNS:             append([]string(nil), cfg.DNS...),
+		CPUCount:        int64(p.Container.CPUs),
+		MemoryBytes:     p.Container.MemoryBytes(),
+		MemorySwapBytes: p.Container.MemorySwapBytes(),
+		ShmSizeBytes:    p.Container.ShmSizeBytes(),
+		SeccompProfile:  p.Docker.SeccompProfileJSON(),
+		DNS:             append([]string(nil), p.Container.DNS...),
 	}
 }
 

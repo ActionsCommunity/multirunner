@@ -2,7 +2,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -266,6 +268,7 @@ type ContainerConfig struct {
 	CPUs         CPUCount  `yaml:"cpus"`
 	MemoryMB     Mebibytes `yaml:"memory_mb"`
 	MemorySwapMB Mebibytes `yaml:"memory_swap_mb"`
+	ShmSizeMB    Mebibytes `yaml:"shm_size_mb"`
 	DNS          []string  `yaml:"dns"`
 }
 
@@ -310,8 +313,11 @@ func (c ContainerConfig) MemoryBytes() int64 { return int64(c.MemoryMB) * bytesP
 // MemorySwapBytes returns the normalized total memory plus swap limit.
 func (c ContainerConfig) MemorySwapBytes() int64 { return int64(c.MemorySwapMB) * bytesPerMiB }
 
+// ShmSizeBytes returns the normalized /dev/shm size; zero keeps Docker's default.
+func (c ContainerConfig) ShmSizeBytes() int64 { return int64(c.ShmSizeMB) * bytesPerMiB }
+
 func (c ContainerConfig) configured() bool {
-	return c.CPUs != 0 || c.MemoryMB != 0 || c.MemorySwapMB != 0 || len(c.DNS) != 0
+	return c.CPUs != 0 || c.MemoryMB != 0 || c.MemorySwapMB != 0 || c.ShmSizeMB != 0 || len(c.DNS) != 0
 }
 
 // publishedFlavors lists the per-OS image flavors CI builds and pushes as tags
@@ -477,7 +483,13 @@ type Docker struct {
 	ShareWorkspace bool      `yaml:"share_workspace"`
 	Isolation      string    `yaml:"isolation"`    // process | hyperv | auto (default, windows)
 	WindowsDinD    string    `yaml:"windows_dind"` // off | host-pipe | hyperv
+	SeccompProfile string    `yaml:"seccomp_profile"`
+	seccompJSON    string
 }
+
+// SeccompProfileJSON returns the validated contents of SeccompProfile, read when
+// the configuration was loaded. It is empty when no profile is configured.
+func (d Docker) SeccompProfileJSON() string { return d.seccompJSON }
 
 // DockerTLS configures mutual-TLS client authentication for a Docker endpoint.
 type DockerTLS struct {
@@ -917,6 +929,9 @@ func (c *Config) Validate() error {
 		if err := validateContainerConfig(p); err != nil {
 			return err
 		}
+		if err := validateSeccompProfile(p); err != nil {
+			return err
+		}
 		if c.Provisioning.IsScaleset() && p.ScaleSet == "" {
 			// Without this the pool would start, hold a session against nothing,
 			// and never receive an assignment. Fail at startup instead.
@@ -1086,6 +1101,89 @@ func windowsPathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+`\`) || strings.HasPrefix(b, a+`\`)
 }
 
+// maxSeccompProfileBytes bounds the profile read at load. Docker's default profile is a
+// few tens of kilobytes; a larger file is almost certainly not a profile.
+const maxSeccompProfileBytes = 1 << 20
+
+func validateSeccompProfile(p *Pool) error {
+	p.Docker.seccompJSON = ""
+	path := p.Docker.SeccompProfile
+	if path == "" {
+		return nil
+	}
+	if p.OS != "linux" || (p.Backend != "" && p.Backend != "docker") {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile requires the Linux Docker backend", p.Name)
+	}
+	data, err := readSeccompProfile(path)
+	if err != nil {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile: %w", p.Name, err)
+	}
+	if err := checkSeccompProfile(data); err != nil {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: %w", p.Name, path, err)
+	}
+	p.Docker.seccompJSON = string(data)
+	return nil
+}
+
+// readSeccompProfile reads a regular file of bounded size. The path is stat'ed before
+// opening so that a directory or device is refused, and the open itself is non-blocking
+// where the platform allows it, so a FIFO swapped in after the stat cannot stall loading.
+// The opened handle is checked again against the stat result before reading.
+func readSeccompProfile(path string) ([]byte, error) {
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if before.Size() > maxSeccompProfileBytes {
+		return nil, fmt.Errorf("%s is %d bytes; the limit is %d", path, before.Size(), maxSeccompProfileBytes)
+	}
+	f, err := openSeccompProfile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return nil, fmt.Errorf("%s changed while it was being opened", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSeccompProfileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSeccompProfileBytes {
+		return nil, fmt.Errorf("%s grew past the limit of %d bytes", path, maxSeccompProfileBytes)
+	}
+	return data, nil
+}
+
+// checkSeccompProfile enforces only the structure Multirunner depends on. The set of action
+// names is not enumerated here, because the daemon owns it and may gain actions. The daemon
+// rejects an unknown action when a container is created, so the error still surfaces.
+func checkSeccompProfile(data []byte) error {
+	var profile map[string]json.RawMessage
+	if err := json.Unmarshal(data, &profile); err != nil || profile == nil {
+		return fmt.Errorf("must be a JSON object")
+	}
+	var action string
+	const prefix = "SCMP_ACT_"
+	if err := json.Unmarshal(profile["defaultAction"], &action); err != nil || len(action) <= len(prefix) || !strings.HasPrefix(action, prefix) {
+		return fmt.Errorf("defaultAction must be a seccomp action name such as SCMP_ACT_ERRNO")
+	}
+	if raw, ok := profile["syscalls"]; ok {
+		var rules []json.RawMessage
+		if err := json.Unmarshal(raw, &rules); err != nil || rules == nil {
+			return fmt.Errorf("syscalls must be an array when present")
+		}
+	}
+	return nil
+}
+
 func validateContainerConfig(p *Pool) error {
 	cfg := p.Container
 	switch {
@@ -1105,6 +1203,12 @@ func validateContainerConfig(p *Pool) error {
 		return fmt.Errorf("pools[%q].container.memory_swap_mb requires memory_mb", p.Name)
 	case cfg.MemorySwapMB != 0 && cfg.MemorySwapMB < cfg.MemoryMB:
 		return fmt.Errorf("pools[%q].container.memory_swap_mb must be >= memory_mb", p.Name)
+	case cfg.ShmSizeMB < 0:
+		return fmt.Errorf("pools[%q].container.shm_size_mb must be >= 0", p.Name)
+	case int64(cfg.ShmSizeMB) > maxMemoryMiB:
+		return fmt.Errorf("pools[%q].container.shm_size_mb overflows bytes", p.Name)
+	case cfg.ShmSizeMB != 0 && (p.OS != "linux" || (p.Backend != "" && p.Backend != "docker")):
+		return fmt.Errorf("pools[%q].container.shm_size_mb requires the Linux Docker backend", p.Name)
 	case p.Backend == "qemu" && cfg.configured():
 		return fmt.Errorf("pools[%q].container settings are unsupported for backend=qemu; use qemu.cpus and qemu.mem_mb", p.Name)
 	case p.OS == "windows" && cfg.MemorySwapMB != 0:

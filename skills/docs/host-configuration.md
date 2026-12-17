@@ -137,6 +137,138 @@ The Docker backend maps a configured cache hostname to Docker's `host-gateway`,
 which lets an embedded cache be reached from a Linux container. See
 [Cache](#cache) for listener and advertisement rules.
 
+### Chromium sandbox: seccomp profile and shared memory
+
+Headless Chromium starts its namespace sandbox with `clone` and `unshare` calls.
+In the reproduction that motivated this feature, Docker's default seccomp
+profile refused them, so a job that ran Chromium, for example through
+Playwright, failed with:
+
+```text
+Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted
+Zygote process exited prematurely with exit code 82
+```
+
+The process then exited with status 134. The same message can also come from
+AppArmor, the kernel, or the runtime. Use [Diagnosing namespace failures](#diagnosing-namespace-failures)
+before changing the profile. Multirunner never changes Docker's default profile.
+Each pool can name its own profile:
+
+```yaml
+pools:
+  - name: linux-chromium
+    os: linux
+    labels: [self-hosted, linux, x64, chromium]
+    container:
+      shm_size_mb: 1024
+    docker:
+      host: "unix:///var/run/docker.sock"
+      seccomp_profile: "/etc/multirunner/seccomp/chromium.json"
+```
+
+| Key | Type and unit | Default / constraint |
+|---|---|---|
+| `container.shm_size_mb` | integer, MiB | Omitted: Docker's default (64 MiB). Must be `>= 0` and must fit in bytes. Sets `HostConfig.ShmSize` (`/dev/shm`). |
+| `docker.seccomp_profile` | path string | Omitted: Docker's default profile. Read and validated when the configuration loads: a regular file of at most 1 MiB holding a JSON object whose `defaultAction` is a `SCMP_ACT_*` name. Sent to the daemon as `SecurityOpt: seccomp=<file contents>`. |
+
+- **Units.** `shm_size_mb` uses mebibytes, like `memory_mb`. The value is
+  multiplied by 1,048,576 to produce bytes.
+- **Backends.** Both keys are for Linux Docker or Podman pools only. Startup
+  fails for `os: windows` (Windows containers), `backend: containerd`,
+  `backend: qemu`, and `backend: host`.
+- **Per pool.** Each pool's values apply only to its own containers.
+- **Compatibility.** Omitting both keys produces the same container as before.
+- **Memory limits.** `/dev/shm` is memory (tmpfs) charged to the container's
+  memory cgroup. When `container.memory_mb` is set, a large `shm_size_mb` uses
+  part of that limit, so keep it well below `memory_mb`. Without `memory_mb`
+  there is no cgroup limit to share.
+- **Relative paths** in `seccomp_profile` resolve from the working directory of
+  the Multirunner process. Use an absolute path.
+- **Restart.** The profile is read at startup only. Restart Multirunner after
+  changing the file.
+
+Multirunner's shared-memory setting was not shown to be required by the
+reproduction that motivated it. A heavy canvas workload rendered with 64 MiB and
+with 1 GiB. Raise `shm_size_mb` only when a job shows `/dev/shm` exhaustion or a
+Chromium bus error.
+
+#### Security
+
+- The profile is an administrator decision. The file path lives in the
+  orchestrator's configuration, and workflows that run on runners cannot change
+  it.
+- Docker's default profile is itself an allowlist. A profile with
+  `defaultAction: SCMP_ACT_ERRNO` is also an allowlist: only the syscalls named
+  in its `SCMP_ACT_ALLOW` rules run. A profile with `defaultAction:
+  SCMP_ACT_ALLOW` is not restrictive by default. It permits every syscall that
+  no later rule restricts, and a rule can still deny a specific syscall. Review
+  the rules, not only the default. Loosening the default is the dangerous change.
+- Multirunner checks only the structure of the file: a regular file, at most 1
+  MiB, a JSON object whose `defaultAction` is a `SCMP_ACT_*` name, and a `syscalls`
+  value that is an array when the key is present. An explicit `"syscalls": null`
+  is rejected; omit the key instead. It does not judge the rules. Action names are
+  validated by the daemon when the container is created or started, so a name
+  the daemon does not know fails that launch with the daemon's error.
+- The official Playwright profile is
+  [`utils/docker/seccomp_profile.json`](https://github.com/microsoft/playwright/blob/main/utils/docker/seccomp_profile.json).
+  It uses `SCMP_ACT_ERRNO` as its default, allows a list of syscalls through
+  `SCMP_ACT_ALLOW` rules, and adds user-namespace permissions to Docker's default
+  profile. It is an example for your own copy, not a Multirunner default. Review
+  it before use, and re-check it when you upgrade Docker or Chromium.
+- Risk scope, by level:
+  - **Container.** A profile that allows more syscalls, or that is applied
+    with `SCMP_ACT_ALLOW` as its default, widens what one job's processes may
+    do inside their own container. Namespaces and capabilities still limit
+    them.
+  - **Pool.** Every job on the pool gets the same profile, so one loose profile
+    affects all jobs that the pool's runners accept. Use a separate pool for
+    jobs that need a different profile.
+  - **Host.** A profile does not protect the host from a container that also
+    has a privileged setting, a mounted Docker socket, or host namespaces. The
+    profile is one layer among several, not a boundary by itself.
+- Store the file where only administrators can write it.
+- Do not work around a namespace failure with `--privileged`, `--no-sandbox`,
+  `seccomp=unconfined`, `CAP_SYS_ADMIN`, a global daemon change, or a mounted
+  Docker socket. Each of these weakens every job on the host.
+
+#### Playwright and Chromium
+
+Playwright disables the Chromium sandbox by default: unless `chromiumSandbox` is
+`true`, it adds `--no-sandbox` to the launch arguments. Enable the sandbox
+explicitly in the job's code:
+
+```js
+const browser = await chromium.launch({ chromiumSandbox: true });
+```
+
+Run the job as a non-root user. The Chromium sandbox is not available to root,
+and the runner image uses `runner` (uid 1001).
+
+#### Diagnosing namespace failures
+
+Chromium's message, `Failed to move to new namespace ... errno = Operation not
+permitted`, shows only that creating a namespace was refused. It does not say
+which layer refused it. Check the layers in this order:
+
+| Layer | How to check | Symptom when it is the cause |
+|---|---|---|
+| Container seccomp profile | `docker inspect` shows the pool's `SecurityOpt`. Run `grep ^Seccomp: /proc/self/status` in the container: `2` means a filter is active. Run the same command with and without the pool's profile. | The default profile, or a profile without the needed syscalls, refuses the namespace syscalls. Adding the pool's profile changes the outcome. |
+| AppArmor | `docker info` lists the security options. On Ubuntu hosts, check whether `kernel.apparmor_restrict_unprivileged_userns` is set. | The same error persists after the profile is correct. The host AppArmor policy, not seccomp, refuses unprivileged user namespaces. |
+| Kernel or host configuration | `sysctl user.max_user_namespaces` and, where present, `kernel.unprivileged_userns_clone`. | The value is `0`, or the setting disables unprivileged user namespaces. |
+| Runtime and user | Confirm the job runs as the non-root `runner` user. Check whether the daemon is rootless or runs in a VM such as Docker Desktop. | The job runs as root, or the daemon's user-namespace setup differs from the host's. |
+
+Use these checks in order. A change to one layer is confirmed only when the
+Chromium job then exits 0. Container exit 82 and exit 134 both follow from a
+crashed Chromium process, so they do not name a layer.
+
+#### Limitations
+
+- Custom profiles can widen what a container may do, and Multirunner does not
+  audit their rules.
+- Windows containers do not support these keys.
+- The profile is read at startup. A running runner keeps the profile it was
+  launched with.
+
 ## Windows Docker / standalone Moby
 
 The Docker-compatible Windows backend requires a Windows-container daemon. The
@@ -730,6 +862,8 @@ default is applied only while the owning feature is switched on.
 | `auth.installation_id` | integer | `0`. Required with `app_id`. |
 | `auth.private_key_path` | string | Empty. `${VAR}` expanded. Required with `app_id`. |
 | `provisioning` | string | `pool`. Also `autoscale`, `webhook` (alias for autoscale), and `scaleset`. Any other value is rejected. |
+| `pools[].container.shm_size_mb` | integer (MiB) | Omitted: Docker default, 64 MiB. `>= 0`, fits in bytes, Linux Docker pools only. |
+| `pools[].docker.seccomp_profile` | string (path) | Omitted: Docker default profile. Read and validated at load; a JSON object with a non-empty `defaultAction`; Linux Docker pools only. |
 | `cache.enabled` | bool | `false`. |
 | `cache.mode` | string | `local-server` when enabled. `off` prevents startup; other values are not validated. |
 | `cache.storage` | string | `filesystem` when enabled. Any other nonempty value fails cache startup. |

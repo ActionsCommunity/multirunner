@@ -96,6 +96,8 @@ pools:
       memory_mb: 4096
       # Total memory plus swap in MiB. Equal to memory_mb to disable swap.
       memory_swap_mb: 4096
+      # Size of /dev/shm in MiB (Linux Docker only). Omit to keep Docker's default.
+      # shm_size_mb: 1024
       dns: [1.1.1.1, 8.8.8.8]
     # Used when provisioning: scaleset. Each pool needs its own scale set,
     # because a scale set carries one label set and therefore one runner OS, so
@@ -105,6 +107,9 @@ pools:
     # scale_set: "multirunner-linux"
     # runner_group: "Default"
     docker:
+      # Administrator-owned seccomp profile (Linux Docker only). Read and validated
+      # at startup. Never replace it with seccomp=unconfined. See host-configuration.md.
+      # seccomp_profile: /etc/multirunner/seccomp/chromium.json
       # WSL2 Docker Engine over TCP, OR Podman/Docker-Desktop docker-compat pipe:
       #   npipe:////./pipe/docker_engine
       host: "tcp://127.0.0.1:2375"
