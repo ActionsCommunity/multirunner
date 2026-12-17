@@ -4,6 +4,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -1100,7 +1101,12 @@ func windowsPathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+`\`) || strings.HasPrefix(b, a+`\`)
 }
 
+// maxSeccompProfileBytes bounds the profile read at load. Docker's default profile is a
+// few tens of kilobytes; a larger file is almost certainly not a profile.
+const maxSeccompProfileBytes = 1 << 20
+
 func validateSeccompProfile(p *Pool) error {
+	p.Docker.seccompJSON = ""
 	path := p.Docker.SeccompProfile
 	if path == "" {
 		return nil
@@ -1108,19 +1114,73 @@ func validateSeccompProfile(p *Pool) error {
 	if p.OS != "linux" || (p.Backend != "" && p.Backend != "docker") {
 		return fmt.Errorf("pools[%q].docker.seccomp_profile requires the Linux Docker backend", p.Name)
 	}
-	data, err := os.ReadFile(path)
+	data, err := readSeccompProfile(path)
 	if err != nil {
-		return fmt.Errorf("pools[%q].docker.seccomp_profile: read %s: %w", p.Name, path, err)
+		return fmt.Errorf("pools[%q].docker.seccomp_profile: %w", p.Name, err)
 	}
-	var profile map[string]json.RawMessage
-	if err := json.Unmarshal(data, &profile); err != nil {
-		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: not a JSON object: %w", p.Name, path, err)
-	}
-	var action string
-	if err := json.Unmarshal(profile["defaultAction"], &action); err != nil || action == "" {
-		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: defaultAction must be a non-empty string", p.Name, path)
+	if err := checkSeccompProfile(data); err != nil {
+		return fmt.Errorf("pools[%q].docker.seccomp_profile %s: %w", p.Name, path, err)
 	}
 	p.Docker.seccompJSON = string(data)
+	return nil
+}
+
+// readSeccompProfile reads a regular file of bounded size. The path is stat'ed before
+// opening so that a directory or device is refused, and the open itself is non-blocking
+// where the platform allows it, so a FIFO swapped in after the stat cannot stall loading.
+// The opened handle is checked again against the stat result before reading.
+func readSeccompProfile(path string) ([]byte, error) {
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if before.Size() > maxSeccompProfileBytes {
+		return nil, fmt.Errorf("%s is %d bytes; the limit is %d", path, before.Size(), maxSeccompProfileBytes)
+	}
+	f, err := openSeccompProfile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		return nil, fmt.Errorf("%s changed while it was being opened", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSeccompProfileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSeccompProfileBytes {
+		return nil, fmt.Errorf("%s grew past the limit of %d bytes", path, maxSeccompProfileBytes)
+	}
+	return data, nil
+}
+
+// checkSeccompProfile enforces only the structure Multirunner depends on. The set of action
+// names is not enumerated here, because the daemon owns it and may gain actions. The daemon
+// rejects an unknown action when a container is created, so the error still surfaces.
+func checkSeccompProfile(data []byte) error {
+	var profile map[string]json.RawMessage
+	if err := json.Unmarshal(data, &profile); err != nil || profile == nil {
+		return fmt.Errorf("must be a JSON object")
+	}
+	var action string
+	const prefix = "SCMP_ACT_"
+	if err := json.Unmarshal(profile["defaultAction"], &action); err != nil || len(action) <= len(prefix) || !strings.HasPrefix(action, prefix) {
+		return fmt.Errorf("defaultAction must be a seccomp action name such as SCMP_ACT_ERRNO")
+	}
+	if raw, ok := profile["syscalls"]; ok {
+		var rules []json.RawMessage
+		if err := json.Unmarshal(raw, &rules); err != nil {
+			return fmt.Errorf("syscalls must be an array")
+		}
+	}
 	return nil
 }
 
