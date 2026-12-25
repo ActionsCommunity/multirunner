@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
@@ -287,7 +288,7 @@ func (h *dockerHandle) Logs(ctx context.Context) (io.ReadCloser, error) {
 }
 
 func (h *dockerHandle) Kill(ctx context.Context) error {
-	stopErr := h.cli.ContainerStop(ctx, h.id, container.StopOptions{})
+	stopErr := h.cli.ContainerStop(ctx, h.id, stopOptions(ctx))
 	if cerrdefs.IsNotFound(stopErr) {
 		stopErr = nil
 	}
@@ -299,4 +300,20 @@ func (h *dockerHandle) Kill(ctx context.Context) error {
 		removeErr = nil
 	}
 	return errors.Join(stopErr, removeErr)
+}
+
+// stopOptions caps the grace period before the daemon sends SIGKILL to half
+// of the caller's remaining deadline. The daemon default (10s) matches the
+// usual cleanup deadline, so the stop request would time out just as the kill
+// lands and leave the container and its registration behind.
+func stopOptions(ctx context.Context) container.StopOptions {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return container.StopOptions{}
+	}
+	seconds := int(time.Until(deadline) / 2 / time.Second)
+	if seconds < 0 {
+		seconds = 0
+	}
+	return container.StopOptions{Timeout: &seconds}
 }

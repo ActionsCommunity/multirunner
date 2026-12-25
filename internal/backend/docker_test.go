@@ -1,9 +1,11 @@
 package backend
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 )
@@ -127,5 +129,24 @@ func TestDockerLaunchConfigsRejectsInvalidControls(t *testing.T) {
 				t.Fatalf("launchConfigs error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestStopOptionsLeavesTimeForStopToReturn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	opts := stopOptions(ctx)
+	if opts.Timeout == nil || *opts.Timeout < 4 || *opts.Timeout > 5 {
+		t.Fatalf("Timeout = %v, want 4-5 seconds for a 10s deadline", opts.Timeout)
+	}
+
+	expired, cancelExpired := context.WithTimeout(t.Context(), -time.Second)
+	defer cancelExpired()
+	if opts := stopOptions(expired); opts.Timeout == nil || *opts.Timeout != 0 {
+		t.Fatalf("expired deadline Timeout = %v, want 0", opts.Timeout)
+	}
+
+	if opts := stopOptions(t.Context()); opts.Timeout != nil {
+		t.Fatalf("no deadline Timeout = %v, want daemon default", *opts.Timeout)
 	}
 }
