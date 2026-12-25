@@ -475,7 +475,27 @@ func hostEnv(base []string, extra map[string]string, stripNames, stripValues []s
 	for k, v := range extra {
 		out = append(out, k+"="+v)
 	}
+	if !envHasKey(out, channelTimeoutEnv) {
+		out = append(out, channelTimeoutEnv+"="+defaultChannelTimeoutSeconds)
+	}
 	return out
+}
+
+// The runner kills a new worker that has not accepted its job within 30 s, and
+// the job is then left orphaned on GitHub. Host runners share a machine whose
+// load can stall .NET startup past that, so default to the runner's maximum.
+const (
+	channelTimeoutEnv            = "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT"
+	defaultChannelTimeoutSeconds = "300"
+)
+
+func envHasKey(env []string, key string) bool {
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupFold(m map[string]string, key string) (string, bool) {

@@ -38,6 +38,27 @@ func TestHostEnvOverridesCaseInsensitively(t *testing.T) {
 	}
 }
 
+func TestHostEnvDefaultsWorkerChannelTimeout(t *testing.T) {
+	got := strings.Join(hostEnv([]string{"OK=1"}, nil, nil, nil), "|")
+	if !strings.Contains(got, "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300") {
+		t.Fatalf("missing default worker channel timeout: %s", got)
+	}
+	for _, tc := range []struct {
+		base  []string
+		extra map[string]string
+		want  string
+	}{
+		{[]string{"github_actions_runner_channel_timeout=90"}, nil, "github_actions_runner_channel_timeout=90"},
+		{nil, map[string]string{"GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT": "120"}, "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=120"},
+	} {
+		env := hostEnv(tc.base, tc.extra, nil, nil)
+		joined := strings.Join(env, "|")
+		if !strings.Contains(joined, tc.want) || strings.Contains(joined, "=300") {
+			t.Fatalf("explicit timeout must win: %v", env)
+		}
+	}
+}
+
 func TestHostEnvStripsSecretsByNameValueAndPrefix(t *testing.T) {
 	got := strings.Join(hostEnv([]string{
 		"github_pat=p1", "COPY=p1", "MULTIRUNNER_X=1", "OK=1",

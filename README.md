@@ -496,6 +496,11 @@ How it behaves:
 - **A runner that never takes a job is a failure.** `run.cmd` exits 0 even when
   the listener fails to start, so a run whose log never shows `Running job:`
   counts as a failed launch (backoff, `max_consecutive_failures`).
+- **Slow worker starts don't lose jobs.** The runner abandons a job whose
+  worker process doesn't accept it within its IPC timeout (30 s by default),
+  which a busy host can exceed. Host runners get
+  `GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300`, the runner's maximum, unless
+  multirunner's own environment already sets it.
 - **Kill stops everything.** The runner starts suspended, is placed in a
   Windows Job Object, and only then resumes, so a kill or shutdown stops every
   process the job started. Shutdown waits for that cleanup.
@@ -600,7 +605,8 @@ behaviour.
   NAT with no extra setup.
 - **`autoscale`** — launch runners on demand up to each pool's `size`:
   - **Polling** (outbound, NAT-safe) — multirunner polls GitHub for queued work
-    and scales up.
+    and scales up. When a runner finishes, it polls again at once, so work
+    queued behind a full pool doesn't wait for the next interval.
   - **Webhook** (low-latency) — set `webhook.listen` to receive `workflow_job`
     events (needs a reachable URL; use a tunnel like smee.io / cloudflared).
     A nonempty `webhook.secret` verifies signatures; an empty one accepts
