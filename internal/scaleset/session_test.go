@@ -9,6 +9,7 @@ import (
 
 	"github.com/actions/scaleset"
 
+	"github.com/GerardSmit/multirunner/internal/backend"
 	"github.com/GerardSmit/multirunner/internal/buildinfo"
 )
 
@@ -150,5 +151,32 @@ func TestIsSessionConflict(t *testing.T) {
 		if isSessionConflict(other) {
 			t.Errorf("unrelated error treated as a session conflict: %v", other)
 		}
+	}
+}
+
+func TestStartupReconcileContinuesWhenRunnerCleanupFails(t *testing.T) {
+	be := &fakeBackend{
+		owned: []backend.OwnedRunner{{ResourceID: "container-1", Name: "runner-1", RunnerID: 11}},
+	}
+	jit := &fakeJIT{removeErr: errJobStillRunning}
+	l := New(t.Context(), jit, be, Options{ScaleSetID: 7})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if err := startupReconcile(t.Context(), l, "linux", logger); err != nil {
+		t.Fatalf("startupReconcile = %v, want nil", err)
+	}
+	if attempts := be.ownedRemovalAttempts(); len(attempts) != 0 {
+		t.Fatalf("backend removal attempts = %v, want record kept for retry", attempts)
+	}
+}
+
+func TestStartupReconcileFailsWhenListingFails(t *testing.T) {
+	be := &fakeBackend{listErr: errors.New(`status="400 Bad Request"`)}
+	l := New(t.Context(), &fakeJIT{}, be, Options{ScaleSetID: 7})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	err := startupReconcile(t.Context(), l, "linux", logger)
+	if err == nil || !isPermanentSessionError(err) {
+		t.Fatalf("startupReconcile = %v, want classified list failure", err)
 	}
 }

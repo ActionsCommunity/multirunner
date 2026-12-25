@@ -103,14 +103,8 @@ func Run(
 			logger.Warn("stop scale set runners failed", slog.String("scaleSet", opts.Name), slog.Any("error", err))
 		}
 	}()
-	reconciled, err := launcher.Reconcile(sessionCtx)
-	if err != nil {
-		return classifySessionError(fmt.Errorf("reconcile scale set %q: %w", opts.Name, err))
-	}
-	if reconciled > 0 {
-		logger.Info("reconciled runners from previous process",
-			slog.String("scaleSet", opts.Name),
-			slog.Int("count", reconciled))
+	if err := startupReconcile(sessionCtx, launcher, opts.Name, logger); err != nil {
+		return err
 	}
 	go launcher.reconcilePeriodically(sessionCtx)
 
@@ -129,6 +123,30 @@ func Run(
 		Run:           listenerSession.run,
 		OnStateChange: opts.OnStateChange,
 	}, defaultSupervisorConfig(), logger)
+}
+
+// startupReconcile fails only when owned runners cannot be listed. A runner that
+// cannot be cleaned up yet (GitHub may still consider its job running) is left
+// for the periodic reconcile to retry.
+func startupReconcile(ctx context.Context, launcher *Launcher, name string, logger *slog.Logger) error {
+	reconciled, err := launcher.Reconcile(ctx)
+	var cleanupErr runnerCleanupError
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return ctx.Err()
+	case errors.As(err, &cleanupErr):
+		logger.Warn("could not clean up some runners from previous process, will retry",
+			slog.String("scaleSet", name),
+			slog.Any("error", err))
+	case err != nil:
+		return classifySessionError(fmt.Errorf("reconcile scale set %q: %w", name, err))
+	}
+	if reconciled > 0 {
+		logger.Info("reconciled runners from previous process",
+			slog.String("scaleSet", name),
+			slog.Int("count", reconciled))
+	}
+	return nil
 }
 
 type listenerSession struct {
