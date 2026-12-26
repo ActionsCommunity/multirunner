@@ -242,6 +242,20 @@ The image defaults to the published `gerardsmit/multirunner-runner-linux:latest`
 and is pulled automatically. Set `image:` only to use your own, or pick a
 prebuilt **flavor** with `image_tier:` (see below).
 
+To run headless Chromium with its sandbox enabled (for example through
+Playwright), give the pool an administrator-owned seccomp profile and, if
+needed, a larger `/dev/shm`:
+
+```yaml
+    container:
+      shm_size_mb: 1024
+    docker:
+      seccomp_profile: "/etc/multirunner/seccomp/chromium.json"
+```
+
+See [Chromium sandbox](skills/docs/host-configuration.md#chromium-sandbox-seccomp-profile-and-shared-memory)
+for the security model, units, and namespace-failure diagnosis.
+
 ### Runner image flavors
 
 The default `minimal` image is just the runner + git. For common toolchains, set

@@ -5,6 +5,7 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -45,6 +46,13 @@ type ContainerSettings struct {
 	// MemorySwapBytes is the total memory plus swap limit. It is supported only
 	// by Linux Docker.
 	MemorySwapBytes int64
+	// ShmSizeBytes sizes /dev/shm. Zero keeps Docker's default. It is supported
+	// only by Linux Docker.
+	ShmSizeBytes int64
+	// SeccompProfile is the seccomp profile JSON, already read and validated on
+	// the orchestrator host. Empty keeps Docker's default profile. It is
+	// supported only by Linux Docker.
+	SeccompProfile string
 	// DNS contains validated IP addresses used as the container's resolvers.
 	DNS []string
 }
@@ -175,6 +183,10 @@ func (r LaunchRequest) validateContainerSettings() error {
 		return fmt.Errorf("memory swap requires a memory limit")
 	case r.Container.MemorySwapBytes != 0 && r.Container.MemorySwapBytes < r.Container.MemoryBytes:
 		return fmt.Errorf("memory swap must be greater than or equal to memory")
+	case r.Container.ShmSizeBytes < 0:
+		return fmt.Errorf("shm size must be >= 0 bytes")
+	case r.Container.SeccompProfile != "" && !json.Valid([]byte(r.Container.SeccompProfile)):
+		return fmt.Errorf("seccomp profile must be valid JSON")
 	}
 	for _, server := range r.Container.DNS {
 		if net.ParseIP(server) == nil {
