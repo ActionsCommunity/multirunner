@@ -7,7 +7,7 @@
 # BASE must match the host build for process isolation: ltsc2025 (build 26100) on
 # Windows 11 24H2 / Server 2025. Use ltsc2022 only with Hyper-V isolation.
 # Generated from images/versions.json by go run ./cmd/update-image-versions.
-ARG BASE=mcr.microsoft.com/windows/servercore:ltsc2025@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1
+ARG BASE=mcr.microsoft.com/windows/servercore:ltsc2025@sha256:ff9b3cd907a8ad1f2634cb194f9687eee3f78698a08c39abb66e9752876f3a95
 
 FROM ${BASE}
 
