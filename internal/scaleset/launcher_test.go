@@ -313,6 +313,8 @@ func TestDesiredCountLaunchesRunnersCarryingTheJITConfig(t *testing.T) {
 		CPUCount:        4,
 		MemoryBytes:     4_294_967_296,
 		MemorySwapBytes: 8_589_934_592,
+		ShmSizeBytes:    1_073_741_824,
+		SeccompProfile:  `{"defaultAction":"SCMP_ACT_ERRNO"}`,
 		DNS:             []string{"1.1.1.1"},
 	}
 	l := New(t.Context(), jit, be, Options{

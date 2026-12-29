@@ -75,6 +75,50 @@ func TestDockerLaunchConfigsOmittedControls(t *testing.T) {
 	if host.NanoCPUs != 0 || host.CPUCount != 0 || host.Memory != 0 || host.MemorySwap != 0 || host.DNS != nil {
 		t.Errorf("omitted controls changed Docker defaults: %+v", host.Resources)
 	}
+	if host.ShmSize != 0 || host.SecurityOpt != nil {
+		t.Errorf("omitted shm/seccomp changed Docker defaults: ShmSize %d, SecurityOpt %v", host.ShmSize, host.SecurityOpt)
+	}
+}
+
+func TestDockerLaunchConfigsSeccompAndShm(t *testing.T) {
+	const profile = `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}`
+	b := &dockerBackend{name: "docker-linux"}
+	req := LaunchRequest{
+		Name:  "runner",
+		Image: "runner:latest",
+		Container: ContainerSettings{
+			ShmSizeBytes:   1_073_741_824,
+			SeccompProfile: profile,
+		},
+	}
+	_, host, err := b.launchConfigs(req)
+	if err != nil {
+		t.Fatalf("launchConfigs: %v", err)
+	}
+	if host.ShmSize != 1_073_741_824 {
+		t.Errorf("ShmSize = %d, want 1073741824", host.ShmSize)
+	}
+	if want := []string{"seccomp=" + profile}; len(host.SecurityOpt) != 1 || host.SecurityOpt[0] != want[0] {
+		t.Errorf("SecurityOpt = %v, want %v", host.SecurityOpt, want)
+	}
+	if host.Privileged || host.CapAdd != nil {
+		t.Errorf("seccomp change widened privileges: Privileged %v, CapAdd %v", host.Privileged, host.CapAdd)
+	}
+}
+
+func TestDockerLaunchConfigsSeccompIsPerLaunch(t *testing.T) {
+	b := &dockerBackend{name: "docker-linux"}
+	_, withProfile, err := b.launchConfigs(LaunchRequest{Name: "chromium", Container: ContainerSettings{SeccompProfile: `{"defaultAction":"SCMP_ACT_ERRNO"}`}})
+	if err != nil {
+		t.Fatalf("launchConfigs with profile: %v", err)
+	}
+	_, plain, err := b.launchConfigs(LaunchRequest{Name: "plain"})
+	if err != nil {
+		t.Fatalf("launchConfigs plain: %v", err)
+	}
+	if len(withProfile.SecurityOpt) != 1 || plain.SecurityOpt != nil {
+		t.Errorf("profile leaked between launches: with %v, plain %v", withProfile.SecurityOpt, plain.SecurityOpt)
+	}
 }
 
 func TestDockerLaunchConfigsRejectsInvalidControls(t *testing.T) {
@@ -117,6 +161,26 @@ func TestDockerLaunchConfigsRejectsInvalidControls(t *testing.T) {
 			backend: "docker-windows",
 			req:     LaunchRequest{Container: ContainerSettings{MemoryBytes: 1024, MemorySwapBytes: 1024}},
 			want:    "unsupported",
+		},
+		"negative shm": {
+			backend: "docker-linux",
+			req:     LaunchRequest{Container: ContainerSettings{ShmSizeBytes: -1}},
+			want:    "shm",
+		},
+		"Windows shm": {
+			backend: "docker-windows",
+			req:     LaunchRequest{Container: ContainerSettings{ShmSizeBytes: 1024}},
+			want:    "unsupported",
+		},
+		"Windows seccomp": {
+			backend: "docker-windows",
+			req:     LaunchRequest{Container: ContainerSettings{SeccompProfile: `{"defaultAction":"SCMP_ACT_ERRNO"}`}},
+			want:    "unsupported",
+		},
+		"malformed seccomp profile": {
+			backend: "docker-linux",
+			req:     LaunchRequest{Container: ContainerSettings{SeccompProfile: `{"defaultAction":`}},
+			want:    "seccomp",
 		},
 	}
 	for name, tc := range cases {

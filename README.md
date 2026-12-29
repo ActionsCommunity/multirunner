@@ -242,6 +242,27 @@ The image defaults to the published `gerardsmit/multirunner-runner-linux:latest`
 and is pulled automatically. Set `image:` only to use your own, or pick a
 prebuilt **flavor** with `image_tier:` (see below).
 
+To run headless Chromium with its sandbox enabled (for example through
+Playwright), give the pool an administrator-owned seccomp profile and, if
+needed, a larger `/dev/shm`:
+
+```yaml
+    container:
+      shm_size_mb: 1024
+    docker:
+      seccomp_profile: "/etc/multirunner/seccomp/chromium.json"
+```
+
+`docker.seccomp_profile` works on Docker. On Podman it requires version 6.2.0 or
+newer. Earlier Podman releases refuse to start a pool that sets it, and the
+error names the detected version. `container.shm_size_mb` has no such
+requirement. Pools without a custom profile keep the daemon's default. Podman 6.2.0
+enables inline profiles; it does not guarantee that a given profile lets Chromium
+start, so test the pool on your Podman release.
+
+See [Chromium sandbox](skills/docs/host-configuration.md#chromium-sandbox-seccomp-profile-and-shared-memory)
+for the security model, units, and namespace-failure diagnosis.
+
 ### Runner image flavors
 
 The default `minimal` image is just the runner + git. For common toolchains, set

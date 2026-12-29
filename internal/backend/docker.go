@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
@@ -140,6 +141,9 @@ func (b *dockerBackend) launchConfigs(req LaunchRequest) (*container.Config, *co
 	if isWindows && req.Container.MemorySwapBytes != 0 {
 		return nil, nil, fmt.Errorf("container %s settings: memory swap is unsupported by Docker on Windows", req.Name)
 	}
+	if isWindows && (req.Container.ShmSizeBytes != 0 || req.Container.SeccompProfile != "") {
+		return nil, nil, fmt.Errorf("container %s settings: shm size and seccomp profiles are unsupported by Docker on Windows", req.Name)
+	}
 
 	env := make([]string, 0, len(req.Env)+1)
 	env = append(env, "JIT_CONFIG="+req.EncodedJITConfig)
@@ -174,6 +178,10 @@ func (b *dockerBackend) launchConfigs(req LaunchRequest) (*container.Config, *co
 	}
 	host.Memory = req.Container.MemoryBytes
 	host.MemorySwap = req.Container.MemorySwapBytes
+	host.ShmSize = req.Container.ShmSizeBytes
+	if req.Container.SeccompProfile != "" {
+		host.SecurityOpt = append(host.SecurityOpt, "seccomp="+req.Container.SeccompProfile)
+	}
 	if isWindows {
 		host.CPUCount = req.Container.CPUCount
 	} else {
@@ -191,6 +199,21 @@ func (b *dockerBackend) launchConfigs(req LaunchRequest) (*container.Config, *co
 }
 
 func (b *dockerBackend) Close() error { return b.cli.Close() }
+
+const daemonVersionTimeout = 30 * time.Second
+
+func (b *dockerBackend) CheckContainerSettings(ctx context.Context, settings ContainerSettings) error {
+	if settings.SeccompProfile == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, daemonVersionTimeout)
+	defer cancel()
+	version, err := b.cli.ServerVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("docker.seccomp_profile cannot be verified: query version of %s: %w", b.name, err)
+	}
+	return checkInlineSeccompSupport(version)
+}
 
 func (b *dockerBackend) ListOwnedRunners(ctx context.Context, ownership RunnerOwnership) ([]OwnedRunner, error) {
 	if err := ownership.Validate(); err != nil || ownership.IsZero() {

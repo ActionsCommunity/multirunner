@@ -48,6 +48,8 @@ func NewLauncher(cfg config.Pool, image string, be backend.Backend, gh github.Cl
 			CPUCount:        int64(cfg.Container.CPUs),
 			MemoryBytes:     cfg.Container.MemoryBytes(),
 			MemorySwapBytes: cfg.Container.MemorySwapBytes(),
+			ShmSizeBytes:    cfg.Container.ShmSizeBytes(),
+			SeccompProfile:  cfg.Docker.SeccompProfileJSON(),
 			DNS:             append([]string(nil), cfg.Container.DNS...),
 		},
 		logger: logger.With("pool", cfg.Name), hooks: hooks,

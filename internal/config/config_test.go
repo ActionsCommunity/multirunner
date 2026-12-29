@@ -1154,6 +1154,9 @@ pools:
 		"swap below memory":    "      memory_mb: 2048\n      memory_swap_mb: 1024",
 		"hostname DNS":         "      dns: [resolver.example.com]",
 		"blank DNS":            `      dns: [""]`,
+		"negative shm":         "      shm_size_mb: -1",
+		"overflowed shm":       fmt.Sprintf("      shm_size_mb: %d", maxMemoryMiB+1),
+		"malformed shm":        "      shm_size_mb: 1GiB",
 	}
 	for name, containerBlock := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1193,6 +1196,32 @@ pools:
     backend: containerd
     container: {dns: [1.1.1.1]}
     docker: {host: h}`,
+		"Windows shm": `
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: windows
+    os: windows
+    container: {shm_size_mb: 1024}
+    docker: {host: h}`,
+		"containerd shm": `
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: windows
+    os: windows
+    backend: containerd
+    container: {shm_size_mb: 1024}
+    docker: {host: h}`,
+		"host backend shm": `
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: host
+    os: windows
+    backend: host
+    container: {shm_size_mb: 1024}
+    host: {allow_unrestricted: true}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1200,5 +1229,165 @@ pools:
 				t.Fatal("Load accepted unsupported container settings")
 			}
 		})
+	}
+}
+
+func TestLoadContainerConfigNormalizesShmSize(t *testing.T) {
+	p := writeConfig(t, `
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: linux-pool
+    os: linux
+    container: {shm_size_mb: 1024}
+    docker: {host: h}
+`)
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := c.Pools[0].Container.ShmSizeBytes(), int64(1_073_741_824); got != want {
+		t.Errorf("ShmSizeBytes = %d, want %d", got, want)
+	}
+}
+
+func writeSeccompProfile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "seccomp.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	return path
+}
+
+func seccompConfig(profilePath string) string {
+	return fmt.Sprintf(`
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: linux-pool
+    os: linux
+    docker: {host: h, seccomp_profile: '%s'}
+`, filepath.ToSlash(profilePath))
+}
+
+func TestLoadSeccompProfileKeepsValidatedContents(t *testing.T) {
+	const profile = `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}`
+	c, err := Load(writeConfig(t, seccompConfig(writeSeccompProfile(t, profile))))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := c.Pools[0].Docker.SeccompProfileJSON(); got != profile {
+		t.Errorf("SeccompProfileJSON = %q, want the file contents %q", got, profile)
+	}
+}
+
+func TestLoadSeccompProfileRejectsInvalidFiles(t *testing.T) {
+	cases := map[string]func(t *testing.T) string{
+		"missing file": func(t *testing.T) string {
+			return filepath.Join(t.TempDir(), "absent.json")
+		},
+		"directory instead of file": func(t *testing.T) string {
+			return t.TempDir()
+		},
+		"malformed JSON": func(t *testing.T) string {
+			return writeSeccompProfile(t, `{"defaultAction":`)
+		},
+		"JSON array": func(t *testing.T) string {
+			return writeSeccompProfile(t, `[]`)
+		},
+		"missing defaultAction": func(t *testing.T) string {
+			return writeSeccompProfile(t, `{"syscalls":[]}`)
+		},
+		"empty defaultAction": func(t *testing.T) string {
+			return writeSeccompProfile(t, `{"defaultAction":""}`)
+		},
+	}
+	for name, makePath := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, seccompConfig(makePath(t)))); err == nil {
+				t.Fatal("Load accepted an invalid seccomp profile")
+			}
+		})
+	}
+}
+
+func TestSeccompProfileRequiresLinuxDocker(t *testing.T) {
+	profile := writeSeccompProfile(t, `{"defaultAction":"SCMP_ACT_ERRNO"}`)
+	cases := map[string]string{
+		"Windows containers": fmt.Sprintf(`
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: windows
+    os: windows
+    docker: {host: h, seccomp_profile: '%s'}`, filepath.ToSlash(profile)),
+		"containerd": fmt.Sprintf(`
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: windows
+    os: windows
+    backend: containerd
+    docker: {host: h, seccomp_profile: '%s'}`, filepath.ToSlash(profile)),
+		"host backend": fmt.Sprintf(`
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: host
+    os: windows
+    backend: host
+    docker: {seccomp_profile: '%s'}
+    host: {allow_unrestricted: true}`, filepath.ToSlash(profile)),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, body)); err == nil {
+				t.Fatal("Load accepted a seccomp profile for an unsupported backend")
+			}
+		})
+	}
+}
+
+func TestSeccompProfileIsolatedPerPool(t *testing.T) {
+	profile := writeSeccompProfile(t, `{"defaultAction":"SCMP_ACT_ERRNO"}`)
+	p := writeConfig(t, fmt.Sprintf(`
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools:
+  - name: chromium
+    os: linux
+    docker: {host: h, seccomp_profile: '%s'}
+  - name: plain
+    os: linux
+    docker: {host: h}
+`, filepath.ToSlash(profile)))
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Pools[0].Docker.SeccompProfileJSON() == "" {
+		t.Error("chromium pool lost its seccomp profile")
+	}
+	if got := c.Pools[1].Docker.SeccompProfileJSON(); got != "" {
+		t.Errorf("plain pool received a seccomp profile: %q", got)
+	}
+}
+
+func TestContainerSettingsDefaultsWhenOmitted(t *testing.T) {
+	p := writeConfig(t, `
+github: {scope: org, owner: myorg}
+auth: {pat: ghp_x}
+pools: [{name: linux-pool, os: linux, docker: {host: h}}]
+`)
+	c, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := c.Pools[0].Container.ShmSizeBytes(); got != 0 {
+		t.Errorf("ShmSizeBytes = %d, want 0 when omitted", got)
+	}
+	if got := c.Pools[0].Docker.SeccompProfileJSON(); got != "" {
+		t.Errorf("SeccompProfileJSON = %q, want empty when omitted", got)
 	}
 }
