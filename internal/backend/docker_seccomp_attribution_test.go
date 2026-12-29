@@ -18,6 +18,8 @@ const (
 	dockerInvalidActionMessage = `failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: string SCMP_ACT_NOT_A_REAL_ACTION is not a valid action for seccomp`
 	podmanProfileOpenMessage   = `container create: opening seccomp profile failed: open {"defaultAction":"SCMP_ACT_NOT_A_REAL_ACTION"}: no such file or directory`
 	podmanProfileNameTooLong   = `container create: opening seccomp profile failed: open {"defaultAction":"SCMP_ACT_ERRNO","archMap":[{"architecture":"SCMP_ARCH_X86_64"}]}: file name too long`
+	podmanCrunInvalidAction    = `start: Error response from daemon: crun: seccomp get action ` + "`SCMP_ACT_NOT_A_REAL_ACTION`" + `: OCI runtime error`
+	podmanCrunInvalidActionCLI = `unable to upgrade to tcp, received 500: Error response from daemon: preparing container de0af134d8f21743457d8403e17d604162fc8e3a22fa9dab5095aa8cad7e30e0 for attach: crun: seccomp get action ` + "`SCMP_ACT_NOT_A_REAL_ACTION`" + `: OCI runtime error`
 )
 
 func classifySeccompStartError(err error, action string) seccompStartFailure {
@@ -30,7 +32,9 @@ func classifySeccompStartError(err error, action string) seccompStartFailure {
 		strings.Contains(msg, "file name too long") {
 		return seccompFailureProfileOpen
 	}
-	if strings.Contains(msg, strings.ToLower(action)+" is not a valid action for seccomp") {
+	name := strings.ToLower(action)
+	if strings.Contains(msg, "string "+name+" is not a valid action for seccomp") ||
+		strings.Contains(msg, "seccomp get action `"+name+"`") {
 		return seccompFailureInvalidAction
 	}
 	return seccompFailureUnattributed
@@ -43,12 +47,16 @@ func TestClassifySeccompStartErrorUsesDaemonMessages(t *testing.T) {
 		action  string
 		want    seccompStartFailure
 	}{
-		"docker rejects the action":                {message: dockerInvalidActionMessage, action: action, want: seccompFailureInvalidAction},
-		"podman cannot open the inline profile":    {message: podmanProfileOpenMessage, action: action, want: seccompFailureProfileOpen},
-		"podman reports the profile name too long": {message: podmanProfileNameTooLong, action: action, want: seccompFailureProfileOpen},
-		"docker names a different action":          {message: dockerInvalidActionMessage, action: "SCMP_ACT_OTHER", want: seccompFailureUnattributed},
-		"unrelated conflict mentioning the action": {message: "container create: name conflict for " + action, action: action, want: seccompFailureUnattributed},
-		"empty message":                            {message: "", action: action, want: seccompFailureUnattributed},
+		"docker rejects the action":                     {message: dockerInvalidActionMessage, action: action, want: seccompFailureInvalidAction},
+		"podman cannot open the inline profile":         {message: podmanProfileOpenMessage, action: action, want: seccompFailureProfileOpen},
+		"podman reports the profile name too long":      {message: podmanProfileNameTooLong, action: action, want: seccompFailureProfileOpen},
+		"podman 6.2.1 crun rejects the action":          {message: podmanCrunInvalidAction, action: action, want: seccompFailureInvalidAction},
+		"podman 6.2.1 crun rejection through the CLI":   {message: podmanCrunInvalidActionCLI, action: action, want: seccompFailureInvalidAction},
+		"podman 6.2.1 crun names a different action":    {message: podmanCrunInvalidAction, action: "SCMP_ACT_OTHER", want: seccompFailureUnattributed},
+		"crun error without the backtick-quoted action": {message: "crun: seccomp get action SCMP_ACT_NOT_A_REAL_ACTION: OCI runtime error", action: action, want: seccompFailureUnattributed},
+		"docker names a different action":               {message: dockerInvalidActionMessage, action: "SCMP_ACT_OTHER", want: seccompFailureUnattributed},
+		"unrelated conflict mentioning the action":      {message: "container create: name conflict for " + action, action: action, want: seccompFailureUnattributed},
+		"empty message": {message: "", action: action, want: seccompFailureUnattributed},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
