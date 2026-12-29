@@ -108,7 +108,8 @@ pools:
     # runner_group: "Default"
     docker:
       # Administrator-owned seccomp profile (Linux Docker only). Read and validated
-      # at startup. Never replace it with seccomp=unconfined. See host-configuration.md.
+      # at startup. On Podman it needs 6.2.0 or newer; the pool fails to start on
+      # older versions. Never replace it with seccomp=unconfined. See host-configuration.md.
       # seccomp_profile: /etc/multirunner/seccomp/chromium.json
       # WSL2 Docker Engine over TCP, OR Podman/Docker-Desktop docker-compat pipe:
       #   npipe:////./pipe/docker_engine

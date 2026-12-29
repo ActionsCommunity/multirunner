@@ -173,9 +173,25 @@ pools:
 
 - **Units.** `shm_size_mb` uses mebibytes, like `memory_mb`. The value is
   multiplied by 1,048,576 to produce bytes.
-- **Backends.** Both keys are for Linux Docker or Podman pools only. Startup
-  fails for `os: windows` (Windows containers), `backend: containerd`,
-  `backend: qemu`, and `backend: host`.
+- **Backends.** Both keys are for Linux pools on the Docker backend, which also
+  covers Podman's Docker-compatible endpoint. Startup fails for `os: windows`
+  (Windows containers), `backend: containerd`, `backend: qemu`, and
+  `backend: host`.
+- **Podman version.** Podman reads an inline seccomp profile from version
+  6.2.0, after upstream commit `4ce2583`. The reported affected releases are
+  5.8.3, 6.0.0 and 6.1.0; they treat the value as a file path, so a pool with
+  `docker.seccomp_profile` cannot start on them. This requirement applies only
+  to `docker.seccomp_profile`. A pool that sets only `container.shm_size_mb` is
+  not checked against Podman's version.
+- **Startup check.** Before any runner is launched, Multirunner asks a pool with
+  `docker.seccomp_profile` for the daemon's version. The check runs for fixed
+  pools, autoscale and scale sets alike. A daemon that reports a `Podman Engine`
+  component older than 6.2.0 stops the pool with an error that names the pool,
+  the key, the detected version and the minimum. Docker daemons and Podman 6.2.0
+  or newer pass. A Podman daemon whose version cannot be read also fails, because
+  Multirunner does not assume support. Multirunner never falls back to Docker's
+  default profile or to a container without a filter. Pools without a custom
+  profile do not query the version.
 - **Per pool.** Each pool's values apply only to its own containers.
 - **Compatibility.** Omitting both keys produces the same container as before.
 - **Memory limits.** `/dev/shm` is memory (tmpfs) charged to the container's
@@ -260,6 +276,54 @@ which layer refused it. Check the layers in this order:
 Use these checks in order. A change to one layer is confirmed only when the
 Chromium job then exits 0. Container exit 82 and exit 134 both follow from a
 crashed Chromium process, so they do not name a layer.
+
+#### Verifying the settings
+
+The Docker tests need a reachable Linux daemon, given by
+`MULTIRUNNER_TEST_DOCKER_HOST`. With that variable set, the tests below fail
+rather than skip when the daemon is missing or is not Linux. They use an inline
+test-only profile that denies `link` and `linkat`. That profile is a fixture,
+not a recommendation for production.
+
+Required checks, run by the `docker-integration` job in
+`.github/workflows/test.yml`:
+
+```sh
+MULTIRUNNER_TEST_DOCKER_HOST=unix:///var/run/docker.sock \
+  go test ./internal/backend/ -v -count=1 \
+  -run 'TestDockerLinuxSeccompProfileBlocksLinkSyscall|TestDockerDaemonRejectsUnknownSeccompAction|TestDockerLinuxShmSizeIsEnforcedInsideContainer'
+```
+
+- `TestDockerLinuxSeccompProfileBlocksLinkSyscall` runs one command under the
+  default profile and under the denying profile. The hard link must succeed
+  under the default and fail with `Operation not permitted` under the custom
+  profile. `Seccomp: 2` is only supporting evidence.
+- `TestDockerLinuxShmSizeIsEnforcedInsideContainer` sets 128 MiB, runs
+  `df -Pk /dev/shm` inside the container, and checks the total capacity
+  (131072 KiB, 134217728 bytes). It sets no seccomp profile.
+- `TestDockerDaemonRejectsUnknownSeccompAction` checks that the daemon, not only
+  Multirunner's structural check, rejects an unknown action.
+
+Version-gate checks need no daemon. They cover the version parser, the Podman
+identification, and the startup path:
+
+```sh
+go test ./internal/backend/ ./cmd/multirunner/ -count=1 \
+  -run 'EngineVersion|CheckInlineSeccomp|CheckContainerSettings|PreparePoolSeccomp'
+```
+
+Optional Chromium rendering test. It needs an image that contains
+`google-chrome` and the administrator's own profile, so it skips without them:
+
+```sh
+MULTIRUNNER_TEST_DOCKER_HOST=unix:///var/run/docker.sock \
+MULTIRUNNER_TEST_CHROME_IMAGE=<image with google-chrome> \
+MULTIRUNNER_TEST_SECCOMP_PROFILE=/etc/multirunner/seccomp/chromium.json \
+  go test ./internal/backend/ -v -count=1 -run TestDockerLinuxChromiumSandboxRendersWithSeccompProfile
+```
+
+The Chromium test is not in CI. Its image is large and depends on the profile
+an administrator chooses, so a pass there is evidence for that host only.
 
 #### Limitations
 
@@ -863,7 +927,7 @@ default is applied only while the owning feature is switched on.
 | `auth.private_key_path` | string | Empty. `${VAR}` expanded. Required with `app_id`. |
 | `provisioning` | string | `pool`. Also `autoscale`, `webhook` (alias for autoscale), and `scaleset`. Any other value is rejected. |
 | `pools[].container.shm_size_mb` | integer (MiB) | Omitted: Docker default, 64 MiB. `>= 0`, fits in bytes, Linux Docker pools only. |
-| `pools[].docker.seccomp_profile` | string (path) | Omitted: Docker default profile. Read and validated at load; a JSON object with a non-empty `defaultAction`; Linux Docker pools only. |
+| `pools[].docker.seccomp_profile` | string (path) | Omitted: Docker default profile. Read and validated at load; a JSON object with a non-empty `defaultAction`; Linux Docker pools only. On Podman, requires 6.2.0 or newer, checked at startup. |
 | `cache.enabled` | bool | `false`. |
 | `cache.mode` | string | `local-server` when enabled. `off` prevents startup; other values are not validated. |
 | `cache.storage` | string | `filesystem` when enabled. Any other nonempty value fails cache startup. |

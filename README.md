@@ -253,6 +253,11 @@ needed, a larger `/dev/shm`:
       seccomp_profile: "/etc/multirunner/seccomp/chromium.json"
 ```
 
+`docker.seccomp_profile` works on Docker. On Podman it requires version 6.2.0 or
+newer. Earlier Podman releases refuse to start a pool that sets it, and the
+error names the detected version. `container.shm_size_mb` has no such
+requirement. Pools without a custom profile keep the daemon's default.
+
 See [Chromium sandbox](skills/docs/host-configuration.md#chromium-sandbox-seccomp-profile-and-shared-memory)
 for the security model, units, and namespace-failure diagnosis.
 
