@@ -651,6 +651,34 @@ func TestQueuedWorkflowJobs_SameSecondUpdateNotCached(t *testing.T) {
 	}
 }
 
+func TestJobCacheRefreshesNewQueuedRunsDuringFanout(t *testing.T) {
+	updated := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := updated.Add(5 * time.Second)
+	cache := jobListCache{now: func() time.Time { return now }}
+	cache.put(101, updated, "queued", [][]string{{"linux"}})
+	cache.put(102, updated, "queued", nil)
+	cache.put(103, updated, "in_progress", nil)
+	now = now.Add(9 * time.Second)
+	if _, hit := cache.get(101, updated, "queued"); !hit {
+		t.Fatal("early poll should still use cached labels")
+	}
+	now = now.Add(time.Second)
+	for _, id := range []int64{101, 102} {
+		if _, hit := cache.get(id, updated, "queued"); hit {
+			t.Fatalf("queued run %d must revalidate even with unchanged run metadata", id)
+		}
+	}
+	if _, hit := cache.get(103, updated, "in_progress"); !hit {
+		t.Fatal("in-progress run lost normal TTL")
+	}
+	now = updated.Add(time.Minute)
+	cache.put(104, updated, "queued", nil)
+	now = now.Add(59 * time.Second)
+	if _, hit := cache.get(104, updated, "queued"); !hit {
+		t.Fatal("long queue should return to normal TTL")
+	}
+}
+
 func TestQueuedWorkflowJobs_ZeroUpdatedAtNotCached(t *testing.T) {
 	var jobCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
