@@ -106,7 +106,15 @@ func checkInlineSeccompSupport(version types.Version) error {
 		return fmt.Errorf("docker.seccomp_profile cannot be verified: the daemon identifies as Podman but reports version %q; upgrade Podman to %s or newer, or remove docker.seccomp_profile", raw, podmanInlineSeccompMinimum)
 	}
 	if detected.compare(podmanInlineSeccompMinimum) < 0 {
-		return fmt.Errorf("docker.seccomp_profile requires Podman %s or newer; detected Podman %s. Upgrade Podman or remove docker.seccomp_profile.", podmanInlineSeccompMinimum, strings.TrimSpace(raw))
+		return inlineSeccompUnsupportedError{detected: strings.TrimSpace(raw)}
 	}
 	return nil
+}
+
+type inlineSeccompUnsupportedError struct {
+	detected string
+}
+
+func (e inlineSeccompUnsupportedError) Error() string {
+	return fmt.Sprintf("docker.seccomp_profile requires Podman %s or newer; detected Podman %s. Upgrade Podman or remove docker.seccomp_profile.", podmanInlineSeccompMinimum, e.detected)
 }

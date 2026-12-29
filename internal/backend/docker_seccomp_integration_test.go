@@ -3,6 +3,7 @@ package backend
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -103,6 +104,24 @@ func requireLinuxDaemon(t *testing.T, be *dockerBackend) {
 	}
 }
 
+func skipUnlessInlineSeccompSupported(t *testing.T, be *dockerBackend) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	version, err := be.cli.ServerVersion(ctx)
+	if err != nil {
+		t.Fatalf("query daemon version: %v", err)
+	}
+	err = checkInlineSeccompSupport(version)
+	var unsupported inlineSeccompUnsupportedError
+	if errors.As(err, &unsupported) {
+		t.Skipf("skipped: the daemon cannot read inline seccomp profiles: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("inline seccomp capability cannot be established: %v", err)
+	}
+}
+
 func runLinkProbe(t *testing.T, be *dockerBackend, name, profile string) (string, int64, string, string) {
 	t.Helper()
 	req := LaunchRequest{
@@ -114,6 +133,7 @@ func runLinkProbe(t *testing.T, be *dockerBackend, name, profile string) (string
 	if err != nil {
 		t.Fatalf("launchConfigs: %v", err)
 	}
+	host.NetworkMode = container.NetworkMode("none")
 	cfg.Entrypoint = []string{"sh", "-c"}
 	cfg.Cmd = []string{linkProbeScript}
 	host.AutoRemove = false
@@ -132,6 +152,7 @@ func TestDockerLinuxSeccompProfileBlocksLinkSyscall(t *testing.T) {
 	}
 	stamp := time.Now().UnixNano()
 
+	skipUnlessInlineSeccompSupported(t, be)
 	_, controlStatus, controlStdout, controlStderr := runLinkProbe(t, be, fmt.Sprintf("multirunner-link-control-%d", stamp), "")
 	if controlStatus != 0 || !strings.Contains(controlStdout, "link-ok") {
 		t.Fatalf("control under the default profile must create a hard link: exit %d\nstdout:\n%s\nstderr:\n%s",
@@ -171,6 +192,7 @@ func createAndStartWithProfile(t *testing.T, be *dockerBackend, name, profile st
 	if err != nil {
 		t.Fatalf("launchConfigs: %v", err)
 	}
+	host.NetworkMode = container.NetworkMode("none")
 	cfg.Cmd = []string{"true"}
 	host.AutoRemove = false
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -203,14 +225,18 @@ func TestDockerDaemonRejectsUnknownSeccompAction(t *testing.T) {
 	const action = "SCMP_ACT_NOT_A_REAL_ACTION"
 	stamp := time.Now().UnixNano()
 
+	skipUnlessInlineSeccompSupported(t, be)
 	_, err := createAndStartWithProfile(t, be, fmt.Sprintf("multirunner-badaction-%d", stamp),
 		`{"defaultAction":"`+action+`"}`)
 	if err == nil {
 		t.Fatal("daemon accepted an unknown seccomp action; Multirunner's structural check must not be the only guard")
 	}
-	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "seccomp") || (!strings.Contains(msg, strings.ToLower(action)) && !strings.Contains(msg, "not a valid action")) {
-		t.Fatalf("start failed, but not because of the seccomp action: %v", err)
+	switch classifySeccompStartError(err, action) {
+	case seccompFailureInvalidAction:
+	case seccompFailureProfileOpen:
+		t.Fatalf("the daemon could not read the profile, so the rejection is not attributable to the action: %v", err)
+	default:
+		t.Fatalf("start failed without an attributable invalid-action error: %v", err)
 	}
 
 	id, err := createAndStartWithProfile(t, be, fmt.Sprintf("multirunner-validaction-%d", stamp),
@@ -234,6 +260,7 @@ func TestDockerLinuxChromiumSandboxRendersWithSeccompProfile(t *testing.T) {
 	requireLinuxDaemon(t, be)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	skipUnlessInlineSeccompSupported(t, be)
 	if err := be.EnsureImage(ctx, image); err != nil {
 		t.Fatalf("EnsureImage: %v", err)
 	}

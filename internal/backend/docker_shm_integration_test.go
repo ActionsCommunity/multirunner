@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/docker/docker/api/types/container"
 )
 
 func parseDfPOSIX(t *testing.T, output string) (totalKiB, usedKiB, availableKiB int64) {
@@ -54,6 +56,7 @@ func TestDockerLinuxShmSizeIsEnforcedInsideContainer(t *testing.T) {
 	}
 	cfg.Entrypoint = []string{"sh", "-c"}
 	cfg.Cmd = []string{"df -Pk /dev/shm"}
+	host.NetworkMode = container.NetworkMode("none")
 	host.AutoRemove = false
 	id := createIntegrationContainer(t, be, cfg, host, req.Name)
 
