@@ -42,6 +42,10 @@ type Options struct {
 	RunnerDir string
 	// StateDir holds ownership records, PID records and per-job logs.
 	StateDir string
+	// WorkspaceDir optionally isolates job I/O from the runner installation.
+	WorkspaceDir string
+	// WorkFolder identifies the configured child during recordless recovery.
+	WorkFolder string
 	// RunnerVersion and RunnerSHA256 pin the actions/runner release. Empty uses
 	// the embedded image manifest; a custom version requires its SHA256.
 	RunnerVersion string
@@ -189,7 +193,10 @@ func (b *Backend) runnerRoot() string {
 // creating them. doctor relies on backend pings being read-only; startup creates
 // the runner directory in EnsureImage and the state directory in Launch.
 func (b *Backend) Ping(ctx context.Context) error {
-	for _, dir := range []string{b.opt.RunnerDir, b.opt.StateDir} {
+	for _, dir := range []string{b.opt.RunnerDir, b.opt.StateDir, b.opt.WorkspaceDir} {
+		if dir == "" {
+			continue
+		}
 		if err := reachableDirectoryPath(dir); err != nil {
 			return fmt.Errorf("host backend directory %s: %w", dir, err)
 		}
@@ -454,7 +461,11 @@ func (b *Backend) CleanupOrphans() error {
 		return errors.Join(errs...)
 	}
 	// No live runner remains: clear stale state even without a record.
-	return b.resetInstall(b.runnerRoot(), "_work", "orphan")
+	name := b.opt.WorkFolder
+	if name == "" {
+		name = "_work"
+	}
+	return b.resetInstall(b.runnerRoot(), name, "orphan")
 }
 
 // hostEnv layers the pool's runner env over the host environment, minus
@@ -475,7 +486,27 @@ func hostEnv(base []string, extra map[string]string, stripNames, stripValues []s
 	for k, v := range extra {
 		out = append(out, k+"="+v)
 	}
+	if !envHasKey(out, channelTimeoutEnv) {
+		out = append(out, channelTimeoutEnv+"="+defaultChannelTimeoutSeconds)
+	}
 	return out
+}
+
+// The runner kills a new worker that has not accepted its job within 30 s, and
+// the job is then left orphaned on GitHub. Host runners share a machine whose
+// load can stall .NET startup past that, so default to the runner's maximum.
+const (
+	channelTimeoutEnv            = "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT"
+	defaultChannelTimeoutSeconds = "300"
+)
+
+func envHasKey(env []string, key string) bool {
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupFold(m map[string]string, key string) (string, bool) {
@@ -521,7 +552,7 @@ var runnerStateFiles = []string{
 // into the state dir as <archiveAs>.diag (or deleted when archiveAs is empty)
 // so one job can't read another's diagnostics from the install.
 func (b *Backend) resetInstall(root, workFolder, archiveAs string) error {
-	if !portableBaseName(workFolder) {
+	if !ValidWorkFolder(workFolder) {
 		return fmt.Errorf("refusing to reset work folder %q", workFolder)
 	}
 	var errs []error
@@ -540,7 +571,9 @@ func (b *Backend) resetInstall(root, workFolder, archiveAs string) error {
 			errs = append(errs, removeTree(diag))
 		}
 	}
-	if !b.opt.KeepWorkspace {
+	if b.opt.WorkspaceDir != "" {
+		errs = append(errs, b.resetWorkspace(workFolder))
+	} else if !b.opt.KeepWorkspace {
 		errs = append(errs, removeTree(filepath.Join(root, workFolder)))
 	}
 	return errors.Join(errs...)

@@ -39,7 +39,7 @@ func RunOnce(ctx context.Context, gh *github.Client, be backend.Backend, spec Sp
 		Name:          spec.Name,
 		RunnerGroupID: spec.RunnerGroupID,
 		Labels:        spec.Labels,
-		WorkFolder:    spec.WorkFolder,
+		WorkFolder:    backend.JITWorkFolder(be, spec.WorkFolder),
 	})
 	if err != nil {
 		return -1, fmt.Errorf("jit config: %w", err)

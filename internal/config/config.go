@@ -453,6 +453,7 @@ type QEMU struct {
 // so a host pool must be bound to an allowlisted workflow tuple unless
 // AllowUnrestricted says otherwise.
 type Host struct {
+	WorkspaceDir      string `yaml:"workspace_dir"`      // optional dedicated parent of work_folder
 	RunnerDir         string `yaml:"runner_dir"`         // extracted runner (default %LOCALAPPDATA%\multirunner\host\<pool>\runner)
 	StateDir          string `yaml:"state_dir"`          // records + per-job logs (default %LOCALAPPDATA%\multirunner\host\<pool>\state)
 	RunnerVersion     string `yaml:"runner_version"`     // "" = image manifest version
@@ -964,7 +965,10 @@ func (c *Config) Validate() error {
 		if stateDir == "" {
 			stateDir = defaultState
 		}
-		for _, dir := range []string{runnerDir, stateDir} {
+		for _, dir := range []string{runnerDir, stateDir, p.Host.WorkspaceDir} {
+			if dir == "" {
+				continue
+			}
 			normalized := strings.ReplaceAll(dir, "/", `\`)
 			if strings.HasPrefix(normalized, `\\?\`) || strings.HasPrefix(normalized, `\\.\`) {
 				return fmt.Errorf("pools[%q].host directories must not use Windows device-namespace paths, got %q", p.Name, dir)
@@ -973,7 +977,7 @@ func (c *Config) Validate() error {
 			for _, previous := range hostDirs {
 				if windowsPathsOverlap(previous.key, key) {
 					return fmt.Errorf("pools[%q] and pools[%q] share host directory space %q and %q; "+
-						"give each host pool non-overlapping runner_dir/state_dir paths",
+						"give each host pool non-overlapping runner_dir/state_dir/workspace_dir paths",
 						previous.pool, p.Name, previous.path, dir)
 				}
 			}
@@ -1031,7 +1035,7 @@ func (c *Config) validateHostPool(p *Pool) error {
 		return fmt.Errorf("pools[%q]: backend: host runs jobs with this user's full access; "+
 			"bind it to repository + workflows (provisioning: autoscale) or set host.allow_unrestricted: true", p.Name)
 	}
-	for _, dir := range []string{p.Host.RunnerDir, p.Host.StateDir} {
+	for _, dir := range []string{p.Host.RunnerDir, p.Host.StateDir, p.Host.WorkspaceDir} {
 		if dir != "" && !windowsAbsPath(dir) {
 			return fmt.Errorf("pools[%q].host directories must be absolute paths, got %q", p.Name, dir)
 		}

@@ -281,3 +281,12 @@ type Backend interface {
 type ContainerSettingsChecker interface {
 	CheckContainerSettings(ctx context.Context, settings ContainerSettings) error
 }
+
+// JITWorkFolder resolves a backend-specific runner path without passing an
+// absolute path to launch records or their cleanup routines.
+func JITWorkFolder(be Backend, name string) string {
+	if resolver, ok := be.(interface{ JITWorkFolder(string) string }); ok {
+		return resolver.JITWorkFolder(name)
+	}
+	return name
+}

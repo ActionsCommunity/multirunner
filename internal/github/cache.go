@@ -438,11 +438,18 @@ func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labe
 		c.entries = make(map[int64]*list.Element)
 		c.lru = list.New()
 	}
+	ttl := c.entryTTL()
+	// Dependent jobs can become runnable while the workflow stays queued
+	// with the same updated_at. Revalidate via ETag during initial fan-out,
+	// then resume the normal cadence for runs waiting on scarce capacity.
+	if c.ttl == 0 && status == "queued" && now.Sub(updatedAt) < time.Minute {
+		ttl = 10 * time.Second
+	}
 	entry := &jobListCacheEntry{
 		runID:     runID,
 		updatedAt: updatedAt,
 		status:    status,
-		expiresAt: now.Add(c.entryTTL()),
+		expiresAt: now.Add(ttl),
 		labels:    cloned,
 	}
 	if existing, ok := c.entries[runID]; ok {
