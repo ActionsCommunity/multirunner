@@ -54,13 +54,7 @@ func TestDockerLinuxContainerControls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	osType, err := be.OSType(ctx)
-	if err != nil {
-		t.Fatalf("OSType: %v", err)
-	}
-	if osType != "linux" {
-		t.Skipf("container controls integration test requires a Linux daemon, got %q", osType)
-	}
+	requireLinuxDaemon(t, be)
 	if err := be.EnsureImage(ctx, dockerIntegrationImage); err != nil {
 		t.Fatalf("EnsureImage: %v", err)
 	}

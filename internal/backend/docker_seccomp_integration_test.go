@@ -14,6 +14,12 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 )
 
+const linkDenyProfile = `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["link","linkat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
+
+const linkProbeScript = `grep '^Seccomp:' /proc/self/status && ` +
+	`printf data > /tmp/src && echo create-ok && ` +
+	`ln /tmp/src /tmp/dst && echo link-ok`
+
 func createIntegrationContainer(t *testing.T, be *dockerBackend, cfg *container.Config, host *container.HostConfig, name string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -32,8 +38,6 @@ func createIntegrationContainer(t *testing.T, be *dockerBackend, cfg *container.
 	return created.ID
 }
 
-// runAndCollect starts a container, waits for it, and returns its exit code and
-// demultiplexed stdout and stderr.
 func runAndCollect(t *testing.T, be *dockerBackend, id string) (int64, string, string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -41,13 +45,25 @@ func runAndCollect(t *testing.T, be *dockerBackend, id string) (int64, string, s
 	if err := be.cli.ContainerStart(ctx, id, container.StartOptions{}); err != nil {
 		t.Fatalf("ContainerStart: %v", err)
 	}
+	return waitAndCollect(t, be, id)
+}
+
+func waitAndCollect(t *testing.T, be *dockerBackend, id string) (int64, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	statusCh, errCh := be.cli.ContainerWait(ctx, id, container.WaitConditionNotRunning)
 	var status int64
 	select {
 	case err := <-errCh:
 		t.Fatalf("ContainerWait: %v", err)
 	case st := <-statusCh:
+		if st.Error != nil {
+			t.Fatalf("ContainerWait response error: %s", st.Error.Message)
+		}
 		status = st.StatusCode
+	case <-ctx.Done():
+		t.Fatalf("waiting for container %s: %v", id, ctx.Err())
 	}
 	logs, err := be.cli.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
@@ -83,12 +99,30 @@ func requireLinuxDaemon(t *testing.T, be *dockerBackend) {
 		t.Fatalf("OSType: %v", err)
 	}
 	if osType != "linux" {
-		t.Skipf("requires a Linux daemon, got %q", osType)
+		t.Fatalf("MULTIRUNNER_TEST_DOCKER_HOST must point at a Linux daemon, got %q", osType)
 	}
 }
 
-func TestDockerLinuxSeccompProfileIsEnforced(t *testing.T) {
-	profile := seccompProfileFromEnv(t)
+func runLinkProbe(t *testing.T, be *dockerBackend, name, profile string) (string, int64, string, string) {
+	t.Helper()
+	req := LaunchRequest{
+		Name:      name,
+		Image:     dockerIntegrationImage,
+		Container: ContainerSettings{SeccompProfile: profile},
+	}
+	cfg, host, err := be.launchConfigs(req)
+	if err != nil {
+		t.Fatalf("launchConfigs: %v", err)
+	}
+	cfg.Entrypoint = []string{"sh", "-c"}
+	cfg.Cmd = []string{linkProbeScript}
+	host.AutoRemove = false
+	id := createIntegrationContainer(t, be, cfg, host, name)
+	status, stdout, stderr := runAndCollect(t, be, id)
+	return id, status, stdout, stderr
+}
+
+func TestDockerLinuxSeccompProfileBlocksLinkSyscall(t *testing.T) {
 	be := dockerIntegrationBackend(t)
 	requireLinuxDaemon(t, be)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -96,43 +130,33 @@ func TestDockerLinuxSeccompProfileIsEnforced(t *testing.T) {
 	if err := be.EnsureImage(ctx, dockerIntegrationImage); err != nil {
 		t.Fatalf("EnsureImage: %v", err)
 	}
+	stamp := time.Now().UnixNano()
 
-	const shmBytes = 128 * 1024 * 1024
-	req := LaunchRequest{
-		Name:      fmt.Sprintf("multirunner-seccomp-%d", time.Now().UnixNano()),
-		Image:     dockerIntegrationImage,
-		Container: ContainerSettings{ShmSizeBytes: shmBytes, SeccompProfile: profile},
+	_, controlStatus, controlStdout, controlStderr := runLinkProbe(t, be, fmt.Sprintf("multirunner-link-control-%d", stamp), "")
+	if controlStatus != 0 || !strings.Contains(controlStdout, "link-ok") {
+		t.Fatalf("control under the default profile must create a hard link: exit %d\nstdout:\n%s\nstderr:\n%s",
+			controlStatus, controlStdout, controlStderr)
 	}
-	cfg, host, err := be.launchConfigs(req)
-	if err != nil {
-		t.Fatalf("launchConfigs: %v", err)
-	}
-	cfg.User = "1001"
-	cfg.Entrypoint = []string{"sh", "-c"}
-	cfg.Cmd = []string{`grep '^Seccomp:' /proc/self/status && echo multirunner-sh-ok`}
-	host.AutoRemove = false
-	id := createIntegrationContainer(t, be, cfg, host, req.Name)
 
+	id, status, stdout, stderr := runLinkProbe(t, be, fmt.Sprintf("multirunner-link-denied-%d", stamp), linkDenyProfile)
 	inspected, err := be.cli.ContainerInspect(ctx, id)
 	if err != nil {
 		t.Fatalf("ContainerInspect: %v", err)
 	}
-	if got := inspected.HostConfig.ShmSize; got != shmBytes {
-		t.Errorf("ShmSize = %d, want %d", got, shmBytes)
-	}
-	if want := "seccomp=" + profile; !strings.Contains(strings.Join(inspected.HostConfig.SecurityOpt, "\n"), want) {
-		t.Errorf("SecurityOpt does not carry the profile contents")
-	}
-
-	status, stdout, stderr := runAndCollect(t, be, id)
-	if status != 0 {
-		t.Fatalf("exit code = %d, want 0; stderr:\n%s", status, stderr)
+	if want := "seccomp=" + linkDenyProfile; !strings.Contains(strings.Join(inspected.HostConfig.SecurityOpt, "\n"), want) {
+		t.Errorf("SecurityOpt does not carry the configured profile")
 	}
 	if !strings.Contains(stdout, "Seccomp:\t2") {
 		t.Errorf("process is not under a seccomp filter (want Seccomp: 2); stdout:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "multirunner-sh-ok") {
-		t.Errorf("shell did not complete under the profile; stdout:\n%s", stdout)
+	if !strings.Contains(stdout, "create-ok") {
+		t.Fatalf("file creation failed, so the link failure cannot be attributed to link; stdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	if strings.Contains(stdout, "link-ok") || status == 0 {
+		t.Fatalf("hard link succeeded under a profile that denies link and linkat (exit %d); stdout:\n%s", status, stdout)
+	}
+	if !strings.Contains(stderr, "ln:") || !strings.Contains(stderr, "Operation not permitted") {
+		t.Errorf("failure is not the EPERM returned by the denied link call; stderr:\n%s", stderr)
 	}
 }
 
@@ -194,7 +218,7 @@ func TestDockerDaemonRejectsUnknownSeccompAction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("control profile with a valid action failed to start, so the earlier failure cannot be attributed to the action: %v", err)
 	}
-	status, _, stderr := runAndCollect(t, be, id)
+	status, _, stderr := waitAndCollect(t, be, id)
 	if status != 0 {
 		t.Fatalf("control container exit = %d, want 0; stderr:\n%s", status, stderr)
 	}

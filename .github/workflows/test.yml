@@ -138,7 +138,14 @@ jobs:
               throw "unexpected published artifact output: $output"
           }
 
-  # Linux container backend against the runner's real Docker daemon.
+  # Linux container backend against the runner's real Docker daemon. With the
+  # endpoint set, the required tests cannot skip: a missing or non-Linux daemon
+  # fails them instead.
+  #   Required: container controls, seccomp enforcement (TestDockerLinuxSeccompProfileBlocksLinkSyscall),
+  #             daemon rejection of an unknown action, and /dev/shm size inside the container
+  #             (TestDockerLinuxShmSizeIsEnforcedInsideContainer).
+  #   Optional: Chromium rendering with the sandbox (needs MULTIRUNNER_TEST_CHROME_IMAGE and
+  #             MULTIRUNNER_TEST_SECCOMP_PROFILE, so it skips here).
   docker-integration:
     runs-on: ubuntu-latest
     env:
@@ -150,7 +157,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Backend integration tests (real Docker daemon)
-        run: go test ./internal/backend/... -v
+        run: go test ./internal/backend/... -v -count=1
 
   # The Windows-container and QEMU backends need configured self-hosted hosts.
   qemu-integration:
