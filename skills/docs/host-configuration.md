@@ -184,9 +184,11 @@ pools:
   to `docker.seccomp_profile`. A pool that sets only `container.shm_size_mb` is
   not checked against Podman's version, so it starts on any Podman release. That
   does not mean the pool works. A larger `/dev/shm` does not replace a seccomp
-  profile, and it does not fix syscall refusals from Chromium's sandbox. Check
-  that a Chromium pool on Podman sets `docker.seccomp_profile` as well as
-  `container.shm_size_mb`, and that Podman is 6.2.0 or newer.
+  profile, and it does not fix syscall refusals from Chromium's sandbox. The
+  6.2.0 minimum covers only the inline profile. It does not show that Chromium
+  renders: that also depends on the profile's content, the kernel, user
+  namespaces and other host controls. Test a Chromium pool on each Podman release
+  you run, with the optional test below.
 - **Startup check.** Before any runner is launched, Multirunner asks a pool with
   `docker.seccomp_profile` for the daemon's version. The check runs for fixed
   pools, autoscale and scale sets alike. A daemon that reports a `Podman Engine`
@@ -235,6 +237,24 @@ Chromium bus error.
   `SCMP_ACT_ALLOW` rules, and adds user-namespace permissions to Docker's default
   profile. It is an example for your own copy, not a Multirunner default. Review
   it before use, and re-check it when you upgrade Docker or Chromium.
+- **Adapted profile for Podman 6.2.1 (validated, not official).** The Playwright
+  profile at commit `ae935a43d9e376e4759548f6b3c6905c7b282333` (SHA-256
+  `cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849`) has no rule
+  for `clone3`, and its default is `SCMP_ACT_ERRNO`. With that profile, a direct
+  `clone3` syscall returns `ENOSYS` (38) under Docker 29.10.2 and `EPERM` (1)
+  under Podman 6.2.1. The probe passed a zero-size argument so that no process
+  was created. glibc's `posix_spawn` falls back to
+  `clone` on `ENOSYS`, so the call succeeds on Docker. On Podman, the same call
+  fails and Chromium's crashpad handler exits with status 133. This document does
+  not establish why the two runtimes return different errors. Adding one rule,
+  `{"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38}`, to the end of
+  the `syscalls` array makes Chromium render on Podman 6.2.1 (SHA-256
+  `54c8dd7351d457aa6fe130a8ebd0de0a6a23da9ffdd244f4c2793a1992ba5eeb`). The
+  default action and every other rule are unchanged. This is an adaptation of the
+  official profile and must be labelled as one. Multirunner does not create or
+  apply it. In the same matrix, the negative control that denies user namespaces
+  still fails on Docker and Podman with the adapted profile, so the rule does not
+  restore the sandbox's refused syscalls.
 - Risk scope, by level:
   - **Container.** A profile that allows more syscalls, or that is applied
     with `SCMP_ACT_ALLOW` as its default, widens what one job's processes may
@@ -327,7 +347,9 @@ MULTIRUNNER_TEST_SECCOMP_PROFILE=/etc/multirunner/seccomp/chromium.json \
 ```
 
 The Chromium test is not in CI. Its image is large and depends on the profile
-an administrator chooses, so a pass there is evidence for that host only.
+an administrator chooses, so a pass there is evidence for that host only. It
+also skips on a Podman daemon older than 6.2.0, which cannot read the inline
+profile, and it runs with `NetworkMode: none` because it renders a local file.
 
 #### Limitations
 

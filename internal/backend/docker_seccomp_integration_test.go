@@ -277,6 +277,7 @@ func TestDockerLinuxChromiumSandboxRendersWithSeccompProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launchConfigs: %v", err)
 	}
+	host.NetworkMode = container.NetworkMode("none")
 	cfg.User = "1001"
 	cfg.Entrypoint = []string{"sh", "-c"}
 	cfg.Cmd = []string{script}
