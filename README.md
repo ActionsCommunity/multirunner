@@ -479,6 +479,7 @@ pools:
     workflow_actor: octocat
     workflow_ref: main              # the run's head_branch, not refs/heads/main
     # host:
+    #   workspace_dir: E:\builds\nightly-sync   # optional new directory on a separate disk
     #   runner_dir: D:\multirunner\nightly-sync\runner   # default %LOCALAPPDATA%\multirunner\host\<pool>\runner
     #   state_dir:  D:\multirunner\nightly-sync\state    # records + per-job logs
     #   runner_version: "2.337.0"                       # with runner_sha256
@@ -520,10 +521,16 @@ How it behaves:
 Use it only for trusted, allowlisted workflows in a private repository. The
 allowlist accepts one `workflow_event` per pool, so a workflow that runs on both
 `schedule` and `workflow_dispatch` needs two host pools. Each pool gets its
-own directories by default; `runner_dir`/`state_dir` must not alias or
-overlap any other host runner/state path, and neither explicit nor default paths
+own directories by default; `runner_dir`, `state_dir` and `workspace_dir` must not alias or
+overlap any other host pool directory, and neither explicit nor default paths
 may use Windows device namespaces (`\\?\` or `\\.\`). A custom `work_folder`
 must also avoid runner-install names such as `bin`, `_diag`, and `run.cmd`.
+
+To separate checkout and build I/O from runner binaries, set `workspace_dir`
+to a new absolute directory dedicated to one pool. MultiRunner creates it
+and checks its ownership marker on reuse. It cleans only the `work_folder`
+child unless `keep_workspace` is set. Omit this option to keep work under
+the versioned runner installation. Drain the pool before changing paths.
 
 ---
 

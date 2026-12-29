@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -384,5 +385,113 @@ func TestExtractZipRejectsTraversal(t *testing.T) {
 	archive, _ := zipWith(t, map[string]string{"../evil.txt": "x"})
 	if err := extractZip(archive, t.TempDir()); err == nil {
 		t.Fatal("traversal entry should be rejected")
+	}
+}
+
+func TestDedicatedWorkspace(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "build")
+	b := &Backend{opt: Options{Pool: "one", RunnerDir: base}}
+	if got := backend.JITWorkFolder(b, "jobs"); got != "jobs" {
+		t.Fatal(got)
+	}
+	b.opt.WorkspaceDir = dir
+	work := filepath.Join(dir, "jobs")
+	if got := backend.JITWorkFolder(b, "jobs"); got != work {
+		t.Fatal(got)
+	}
+	reset := func() {
+		t.Helper()
+		if err := b.resetInstall(base, "jobs", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset()
+	for _, path := range []string{work, filepath.Join(base, "jobs"), filepath.Join(dir, "other")} {
+		if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.opt.Pool = "two"
+	if b.resetInstall(base, "jobs", "") == nil {
+		t.Fatal("adopted another pool")
+	}
+	b.opt.Pool = "one"
+	b.opt.KeepWorkspace = true
+	reset()
+	if _, err := os.Stat(work); err != nil {
+		t.Fatal(err)
+	}
+	b.opt.KeepWorkspace = false
+	reset()
+	if _, err := os.Stat(work); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(base, "jobs"), filepath.Join(dir, "other")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.resetWorkspace("../jobs") == nil {
+		t.Fatal("accepted traversal")
+	}
+	b.opt.WorkspaceDir = base
+	if b.resetWorkspace("jobs") == nil {
+		t.Fatal("adopted unmarked directory")
+	}
+}
+
+func TestWorkspaceOrphanCleanup(t *testing.T) {
+	base := t.TempDir()
+	b := &Backend{opt: Options{Pool: "one", RunnerDir: filepath.Join(base, "runner"), StateDir: filepath.Join(base, "state"), WorkspaceDir: filepath.Join(base, "build"), WorkFolder: "custom"}}
+	if err := b.CleanupOrphans(); err != nil {
+		t.Fatal(err)
+	}
+	dir := b.JITWorkFolder("custom")
+	if err := os.MkdirAll(filepath.Join(dir, ".git", "objects"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "objects", "obj"), []byte("test"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CleanupOrphans(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceLink(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "build")
+	target := filepath.Join(base, "unrelated")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	b := &Backend{opt: Options{Pool: "one", WorkspaceDir: work}}
+	if err := b.resetWorkspace("_work"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(target, "keep")
+	if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(work, "_work")); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		// Directory junctions need no symlink privilege on Windows.
+		cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "_work", `..\unrelated`)
+		cmd.Dir = work
+		if out, e := cmd.CombinedOutput(); e != nil {
+			t.Fatalf("junction: %v (%s)", e, out)
+		}
+	}
+	if err := b.resetWorkspace("_work"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
 	}
 }
