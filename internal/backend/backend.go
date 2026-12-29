@@ -277,3 +277,7 @@ type Backend interface {
 	// Close releases backend resources (daemon client connections).
 	Close() error
 }
+
+type ContainerSettingsChecker interface {
+	CheckContainerSettings(ctx context.Context, settings ContainerSettings) error
+}

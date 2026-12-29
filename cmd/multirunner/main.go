@@ -933,7 +933,7 @@ func runAutoscale(ctx context.Context, cfg *config.Config, ghProvider github.Cli
 
 // preparePool builds and validates a pool's backend, offering to install a
 // missing Windows-container daemon when running interactively.
-func preparePool(ctx context.Context, pc config.Pool, interactive, installDeps bool, logger *slog.Logger) (backend.Backend, error) {
+func preparePool(ctx context.Context, pc config.Pool, interactive, installDeps bool, logger *slog.Logger) (_ backend.Backend, err error) {
 	be, err := newBackend(pc)
 	if err != nil {
 		return nil, err
@@ -942,6 +942,11 @@ func preparePool(ctx context.Context, pc config.Pool, interactive, installDeps b
 		logger.Warn("skipping pool with unknown os", "pool", pc.Name, "os", pc.OS)
 		return nil, nil
 	}
+	defer func() {
+		if err != nil {
+			_ = be.Close()
+		}
+	}()
 	if qemu, ok := be.(*winvm.Backend); ok {
 		qemu.CleanupOrphans()
 	}
@@ -967,6 +972,11 @@ func preparePool(ctx context.Context, pc config.Pool, interactive, installDeps b
 	if osType, err := be.OSType(ctx); err == nil && osType != "" && osType != pc.OS {
 		return nil, fmt.Errorf("pool %s: daemon at %s is in %q mode, but pool os is %q (wrong container mode)",
 			pc.Name, pc.Docker.Host, osType, pc.OS)
+	}
+	if checker, ok := be.(backend.ContainerSettingsChecker); ok {
+		if err := checker.CheckContainerSettings(ctx, normalizedContainerSettings(pc)); err != nil {
+			return nil, fmt.Errorf("pool %q: %w", pc.Name, err)
+		}
 	}
 	return be, nil
 }
