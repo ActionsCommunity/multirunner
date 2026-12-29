@@ -182,7 +182,11 @@ pools:
   5.8.3, 6.0.0 and 6.1.0; they treat the value as a file path, so a pool with
   `docker.seccomp_profile` cannot start on them. This requirement applies only
   to `docker.seccomp_profile`. A pool that sets only `container.shm_size_mb` is
-  not checked against Podman's version.
+  not checked against Podman's version, so it starts on any Podman release. That
+  does not mean the pool works. A larger `/dev/shm` does not replace a seccomp
+  profile, and it does not fix syscall refusals from Chromium's sandbox. Check
+  that a Chromium pool on Podman sets `docker.seccomp_profile` as well as
+  `container.shm_size_mb`, and that Podman is 6.2.0 or newer.
 - **Startup check.** Before any runner is launched, Multirunner asks a pool with
   `docker.seccomp_profile` for the daemon's version. The check runs for fixed
   pools, autoscale and scale sets alike. A daemon that reports a `Podman Engine`
