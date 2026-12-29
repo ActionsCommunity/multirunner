@@ -171,6 +171,11 @@ func isPermanentSessionError(err error) bool {
 		return true
 	}
 	message := err.Error()
+	// GitHub rejects deleting a runner it still considers busy with 400; that
+	// clears once the job is released, so it must stay retryable.
+	if strings.Contains(message, "is currently running a job") {
+		return false
+	}
 	for _, status := range []string{"400", "422"} {
 		if isHTTPStatusMessage(message, status) {
 			return true

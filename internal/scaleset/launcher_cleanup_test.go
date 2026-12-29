@@ -471,3 +471,51 @@ func TestReconcileSkipsCurrentlyTrackedRunner(t *testing.T) {
 		t.Fatalf("removed active backend resources = %v", attempts)
 	}
 }
+
+var errJobStillRunning = errors.New(`request DELETE https://api.github.com/runners/11 failed (status="400 Bad Request"): ` +
+	`job still running: Runner runner-1 is currently running a job and cannot be deleted.`)
+
+func TestReconcileReportsRunnerCleanupFailureAndRetriesLater(t *testing.T) {
+	be := &fakeBackend{
+		owned: []backend.OwnedRunner{{ResourceID: "container-1", Name: "runner-1", RunnerID: 11}},
+	}
+	jit := &fakeJIT{removeErr: errJobStillRunning}
+	l := New(t.Context(), jit, be, Options{
+		ScaleSetID: 7,
+		Ownership: backend.RunnerOwnership{
+			Instance: "host-a", Target: "https://github.com/o/r", Pool: "linux", ScaleSetID: 7,
+		},
+	})
+
+	count, err := l.Reconcile(t.Context())
+	var cleanupErr runnerCleanupError
+	if count != 0 || !errors.As(err, &cleanupErr) {
+		t.Fatalf("Reconcile = (%d, %v), want zero and runnerCleanupError", count, err)
+	}
+	if !errors.Is(err, errJobStillRunning) {
+		t.Fatalf("Reconcile error = %v, want it to wrap the registration failure", err)
+	}
+	if attempts := be.ownedRemovalAttempts(); len(attempts) != 0 {
+		t.Fatalf("backend removal attempts = %v, want none while registration remains", attempts)
+	}
+
+	jit.removeErr = nil
+	count, err = l.Reconcile(t.Context())
+	if err != nil || count != 1 {
+		t.Fatalf("retry Reconcile = (%d, %v), want (1, nil)", count, err)
+	}
+	if attempts := be.ownedRemovalAttempts(); len(attempts) != 1 {
+		t.Fatalf("backend removal attempts = %v, want one after retry", attempts)
+	}
+}
+
+func TestReconcileListFailureIsNotRunnerCleanupError(t *testing.T) {
+	be := &fakeBackend{listErr: errors.New("docker unavailable")}
+	l := New(t.Context(), &fakeJIT{}, be, Options{ScaleSetID: 7})
+
+	_, err := l.Reconcile(t.Context())
+	var cleanupErr runnerCleanupError
+	if err == nil || errors.As(err, &cleanupErr) {
+		t.Fatalf("Reconcile error = %v, want non-cleanup list error", err)
+	}
+}

@@ -223,6 +223,13 @@ func TestConfigurationErrorsRemainPermanent(t *testing.T) {
 	}
 }
 
+func TestRunnerStillRunningJobIsRecoverable(t *testing.T) {
+	err := errors.New(`remove runner mr-1: request DELETE https://example/runners/9 failed (status="400 Bad Request"): job still running: Runner mr-1 is currently running a job and cannot be deleted.`)
+	if isPermanentSessionError(err) {
+		t.Fatalf("error %q was permanent", err)
+	}
+}
+
 func TestAuthenticationAndRateLimitErrorsAreRecoverable(t *testing.T) {
 	for _, err := range []error{
 		errors.New(`request failed(status="401 Unauthorized")`),
