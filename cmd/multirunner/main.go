@@ -974,6 +974,7 @@ func preparePool(ctx context.Context, pc config.Pool, interactive, installDeps b
 func newBackend(pc config.Pool) (backend.Backend, error) {
 	if pc.Backend == "host" {
 		return hostrunner.NewBackend(hostrunner.Options{
+			WorkFolder: pc.WorkFolder, WorkspaceDir: pc.Host.WorkspaceDir,
 			Pool: pc.Name, RunnerDir: pc.Host.RunnerDir, StateDir: pc.Host.StateDir,
 			RunnerVersion: pc.Host.RunnerVersion, RunnerSHA256: pc.Host.RunnerSHA256,
 			KeepWorkspace: pc.Host.KeepWorkspace, AllowLocalSystem: pc.Host.AllowLocalSystem,
