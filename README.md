@@ -115,6 +115,14 @@ curl -fsSL https://raw.githubusercontent.com/ActionsCommunity/multirunner/main/s
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ActionsCommunity/multirunner/main/scripts/install.ps1))) -Version v1.2.3 -InstallDir C:\Tools\Multirunner
 ```
 
+The installers always check the binary against the release's `SHA256SUMS.txt`.
+That file comes from the same release, so it only catches a corrupted download.
+To also confirm the binary was built and signed by this repository's release
+workflow, install and sign in to the [GitHub CLI](https://cli.github.com/) and
+add `--verify-attestation` (`-VerifyAttestation` on Windows), or set
+`MULTIRUNNER_VERIFY_ATTESTATION=1`. Releases published before build provenance
+attestations were added (v0.0.3 and earlier) can't pass this check.
+
 Installer sources:
 [`scripts/install.sh`](https://github.com/ActionsCommunity/multirunner/blob/main/scripts/install.sh)
 and

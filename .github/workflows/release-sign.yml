@@ -42,6 +42,12 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Matches releaseVersionParts in internal/update/verify.go. Later
+          # steps use the tag in paths and arguments, so reject anything else.
+          if ! [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "release tag is not vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
           git fetch --no-tags origin \
             "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           tag_commit="$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")"
@@ -70,7 +76,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Download unsigned request from authorized source run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -82,17 +88,22 @@ jobs:
           run-id: ${{ needs.authorize.outputs.source-run-id }}
 
       - name: Verify unsigned request with authorized commit
+        env:
+          AUTHORIZED_TAG: ${{ needs.authorize.outputs.tag }}
+          AUTHORIZED_COMMIT: ${{ needs.authorize.outputs.commit }}
+          AUTHORIZED_SOURCE_RUN_ID: ${{ needs.authorize.outputs.source-run-id }}
+          AUTHORIZED_SOURCE_INVOCATION: ${{ needs.authorize.outputs.source-invocation }}
         run: |
           set -euo pipefail
           go run ./cmd/update-repository verify-prepared \
             -request signing-request \
-            -version "${{ needs.authorize.outputs.tag }}" \
-            -commit "${{ needs.authorize.outputs.commit }}" \
+            -version "$AUTHORIZED_TAG" \
+            -commit "$AUTHORIZED_COMMIT" \
             -repository "$GITHUB_REPOSITORY" \
             -workflow ".github/workflows/release-sign.yml" \
             -builder-id "https://github.com/actions/runner" \
-            -invocation-id "${{ needs.authorize.outputs.source-invocation }}" \
-            -source-run-id "${{ needs.authorize.outputs.source-run-id }}"
+            -invocation-id "$AUTHORIZED_SOURCE_INVOCATION" \
+            -source-run-id "$AUTHORIZED_SOURCE_RUN_ID"
 
   sign:
     needs: [authorize, prepare-signing-request]
@@ -336,6 +347,7 @@ jobs:
           MULTIRUNNER_TUF_TIMESTAMP_PRIVATE_KEY_PEM: ${{ secrets.MULTIRUNNER_TUF_TIMESTAMP_PRIVATE_KEY_PEM }}
           MULTIRUNNER_TUF_SNAPSHOT_PRIVATE_KEY_PEM: ${{ secrets.MULTIRUNNER_TUF_SNAPSHOT_PRIVATE_KEY_PEM }}
           MULTIRUNNER_TUF_TARGETS_PRIVATE_KEY_PEM: ${{ secrets.MULTIRUNNER_TUF_TARGETS_PRIVATE_KEY_PEM }}
+          AUTHORIZED_TAG: ${{ needs.authorize.outputs.tag }}
         run: |
           set -euo pipefail
           umask 077
@@ -473,7 +485,7 @@ jobs:
 
           cleanup
           keys=()
-          (cd "$repository" && zip -Xqr "../multirunner_update_repository_${{ needs.authorize.outputs.tag }}.zip" .)
+          (cd "$repository" && zip -Xqr "../multirunner_update_repository_${AUTHORIZED_TAG}.zip" .)
 
       - name: Upload signed repository for no-key verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -498,7 +510,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Download signed repository
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -525,24 +537,29 @@ jobs:
           run-id: ${{ needs.authorize.outputs.source-run-id }}
 
       - name: Verify signatures, links, provenance, and publication bytes
+        env:
+          AUTHORIZED_TAG: ${{ needs.authorize.outputs.tag }}
+          AUTHORIZED_COMMIT: ${{ needs.authorize.outputs.commit }}
+          AUTHORIZED_SOURCE_RUN_ID: ${{ needs.authorize.outputs.source-run-id }}
+          AUTHORIZED_SOURCE_INVOCATION: ${{ needs.authorize.outputs.source-invocation }}
         run: |
           set -euo pipefail
           verify_args=(
             -request signing-request
-            -version "${{ needs.authorize.outputs.tag }}"
-            -commit "${{ needs.authorize.outputs.commit }}"
+            -version "$AUTHORIZED_TAG"
+            -commit "$AUTHORIZED_COMMIT"
             -repository "$GITHUB_REPOSITORY"
             -workflow ".github/workflows/release-sign.yml"
             -builder-id "https://github.com/actions/runner"
-            -invocation-id "${{ needs.authorize.outputs.source-invocation }}"
-            -source-run-id "${{ needs.authorize.outputs.source-run-id }}"
+            -invocation-id "$AUTHORIZED_SOURCE_INVOCATION"
+            -source-run-id "$AUTHORIZED_SOURCE_RUN_ID"
           )
           go run ./cmd/update-repository verify-final \
             "${verify_args[@]}" \
             -repository-dir signed-output/repository \
             -dist dist
           mkdir extracted-repository
-          unzip -q "signed-output/multirunner_update_repository_${{ needs.authorize.outputs.tag }}.zip" \
+          unzip -q "signed-output/multirunner_update_repository_${AUTHORIZED_TAG}.zip" \
             -d extracted-repository
           go run ./cmd/update-repository verify-final \
             "${verify_args[@]}" \
@@ -550,11 +567,13 @@ jobs:
             -dist dist
 
       - name: Assemble verified publication artifact
+        env:
+          AUTHORIZED_TAG: ${{ needs.authorize.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p verified-publication/assets
           cp -a dist/. verified-publication/assets/
-          cp "signed-output/multirunner_update_repository_${{ needs.authorize.outputs.tag }}.zip" \
+          cp "signed-output/multirunner_update_repository_${AUTHORIZED_TAG}.zip" \
             verified-publication/assets/
 
       - name: Upload verified publication artifact
@@ -570,13 +589,20 @@ jobs:
     timeout-minutes: 90
     permissions:
       actions: read
+      attestations: write
       contents: write
+      id-token: write
     steps:
       - name: Download verified publication artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: multirunner-verified-publication
           path: verified-publication
+
+      - name: Attest build provenance for verified assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: verified-publication/assets/*
 
       - name: Publish immutable GitHub release
         env:

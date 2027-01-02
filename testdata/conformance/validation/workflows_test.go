@@ -257,6 +257,48 @@ func TestReleaseSigningWorkflowIsolatesPrivateKeys(t *testing.T) {
 	}
 }
 
+func TestReleaseWorkflowsHardenTagAndBuildInputs(t *testing.T) {
+	t.Parallel()
+	// Expressions belong in env:/with: values; inside run: scripts a crafted
+	// tag or output would be spliced into shell source.
+	yamlValueExpression := regexp.MustCompile(`^[A-Za-z0-9_-]+: .*\$\{\{`)
+	for _, name := range []string{"release.yml", "release-sign.yml"} {
+		content := string(readProjectFile(t, ".github", "workflows", name))
+		for lineNumber, line := range strings.Split(content, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.Contains(trimmed, "${{") && !yamlValueExpression.MatchString(trimmed) {
+				t.Errorf("%s line %d expands an expression inside a script: %s", name, lineNumber+1, trimmed)
+			}
+			if trimmed == "cache: true" || strings.HasPrefix(trimmed, "cache: pnpm") {
+				t.Errorf("%s line %d enables a build cache in a release job", name, lineNumber+1)
+			}
+		}
+	}
+
+	signing := string(readProjectFile(t, ".github", "workflows", "release-sign.yml"))
+	authorize := workflowSection(t, signing, "  authorize:", "  prepare-signing-request:")
+	if !strings.Contains(authorize, `=~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]`) {
+		t.Error("authorize job must reject tags that are not vMAJOR.MINOR.PATCH")
+	}
+	publish := workflowSection(t, signing, "  publish:", "")
+	for _, required := range []string{
+		"attestations: write",
+		"id-token: write",
+		"actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
+		"subject-path: verified-publication/assets/*",
+	} {
+		if !strings.Contains(publish, required) {
+			t.Errorf("publish job is missing build provenance requirement %q", required)
+		}
+	}
+	for _, script := range []string{"install.sh", "install.ps1"} {
+		content := string(readProjectFile(t, "scripts", script))
+		if !strings.Contains(content, `--signer-workflow "$repository/.github/workflows/release-sign.yml"`) {
+			t.Errorf("%s does not bind attestation verification to release-sign.yml", script)
+		}
+	}
+}
+
 func TestReleaseBuildProducesBoundUnsignedSigningRequest(t *testing.T) {
 	t.Parallel()
 	content := string(readProjectFile(t, ".github", "workflows", "release.yml"))

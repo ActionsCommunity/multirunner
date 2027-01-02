@@ -4,22 +4,26 @@ set -eu
 repository="ActionsCommunity/multirunner"
 version="${MULTIRUNNER_VERSION:-latest}"
 install_dir="${MULTIRUNNER_INSTALL_DIR:-}"
+verify_attestation="${MULTIRUNNER_VERIFY_ATTESTATION:-0}"
 
 usage() {
 	cat <<'EOF'
 Install the Multirunner CLI from a verified GitHub release.
 
 Usage:
-  install.sh [--version <tag>] [--install-dir <path>]
+  install.sh [--version <tag>] [--install-dir <path>] [--verify-attestation]
 
 Options:
-  --version       Release tag to install, such as v1.2.3 (default: latest)
-  --install-dir   Destination directory (default: ~/.local/bin)
-  -h, --help      Show this help
+  --version             Release tag to install, such as v1.2.3 (default: latest)
+  --install-dir         Destination directory (default: ~/.local/bin)
+  --verify-attestation  Also require a GitHub build provenance attestation
+                        signed by the release workflow (needs an authenticated gh)
+  -h, --help            Show this help
 
 Environment:
   MULTIRUNNER_VERSION
   MULTIRUNNER_INSTALL_DIR
+  MULTIRUNNER_VERIFY_ATTESTATION=1
 EOF
 }
 
@@ -39,6 +43,10 @@ while [ "$#" -gt 0 ]; do
 			[ "$#" -ge 2 ] || fail "--install-dir requires a value"
 			install_dir=$2
 			shift 2
+			;;
+		--verify-attestation)
+			verify_attestation=1
+			shift
 			;;
 		-h|--help)
 			usage
@@ -154,6 +162,22 @@ else
 	fail "sha256sum or shasum is required"
 fi
 [ "$actual" = "$expected" ] || fail "checksum verification failed for $asset"
+
+# SHA256SUMS.txt comes from the same release as the binary, so it only catches
+# corrupted downloads. The attestation proves the binary came from this
+# repository's release-sign workflow.
+if [ "$verify_attestation" = 1 ]; then
+	command -v gh >/dev/null 2>&1 ||
+		fail "--verify-attestation requires the GitHub CLI (gh)"
+	gh attestation verify "$temp_dir/$asset" \
+		--repo "$repository" \
+		--signer-workflow "$repository/.github/workflows/release-sign.yml" \
+		>/dev/null ||
+		fail "build provenance attestation verification failed for $asset"
+	printf 'Verified build provenance attestation for %s.\n' "$asset"
+else
+	printf 'Verified SHA-256 checksum only. Use --verify-attestation to also verify build provenance.\n'
+fi
 
 chmod 0755 "$temp_dir/$asset"
 version_output=$("$temp_dir/$asset" --version 2>&1) ||

@@ -2,7 +2,8 @@
 param(
     [string]$Version = $(if ($env:MULTIRUNNER_VERSION) { $env:MULTIRUNNER_VERSION } else { "latest" }),
     [string]$InstallDir = $env:MULTIRUNNER_INSTALL_DIR,
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    [switch]$VerifyAttestation = ($env:MULTIRUNNER_VERIFY_ATTESTATION -eq "1")
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,6 +70,24 @@ try {
     $actual = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
         throw "Checksum verification failed for $asset"
+    }
+
+    # SHA256SUMS.txt comes from the same release as the binary, so it only
+    # catches corrupted downloads. The attestation proves the binary came from
+    # this repository's release-sign workflow.
+    if ($VerifyAttestation) {
+        if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            throw "-VerifyAttestation requires the GitHub CLI (gh)"
+        }
+        & gh attestation verify $assetPath `
+            --repo $repository `
+            --signer-workflow "$repository/.github/workflows/release-sign.yml" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Build provenance attestation verification failed for $asset"
+        }
+        Write-Output "Verified build provenance attestation for $asset."
+    } else {
+        Write-Output "Verified SHA-256 checksum only. Use -VerifyAttestation to also verify build provenance."
     }
 
     Unblock-File -LiteralPath $assetPath
