@@ -264,6 +264,11 @@ func RollbackPending(
 	if err := restoreDatabaseForRollback(context.Background(), root, handoff, options); err != nil {
 		return Handoff{}, "", false, err
 	}
+	// CommitHealthy may have selected the rejected worker before it failed or
+	// crashed, so reselect the pre-update worker before recording the rollback.
+	if err := restoreCurrentForRollback(root, handoff, options.HandoffKey); err != nil {
+		return Handoff{}, "", false, err
+	}
 	handoff.State = StateRolledBack
 	handoff.CompletedAt = now.UTC()
 	handoff.UpdatedAt = handoff.CompletedAt
@@ -272,6 +277,20 @@ func RollbackPending(
 		return Handoff{}, "", false, err
 	}
 	return handoff, handoff.RollbackPath, true, nil
+}
+
+func restoreCurrentForRollback(root string, handoff Handoff, key []byte) error {
+	if handoff.RollbackCurrent != nil {
+		current := *handoff.RollbackCurrent
+		return writeSignedJSON(currentPath(root), &current, key, false)
+	}
+	if err := os.Remove(currentPath(root)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return syncDirectory(root)
 }
 
 func CommitHealthy(

@@ -346,6 +346,44 @@ func TestActivationRollbackKeepsPreviousWorker(t *testing.T) {
 	}
 }
 
+func TestRollbackAfterInterruptedCommitReselectsPreviousWorker(t *testing.T) {
+	fixture := newUpdateServiceFixture(t)
+	metadata, err := fixture.service.Stage(t.Context(), "update-1", Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, activated, err := ActivatePending(
+		t.Context(), fixture.activationOptions(),
+	); err != nil || !activated {
+		t.Fatalf("ActivatePending = %v, %v", activated, err)
+	}
+	failing := &failingUpdateStore{Store: fixture.store}
+	if _, committed, err := CommitHealthy(
+		t.Context(), fixture.healthyOptions(metadata.ArtifactPath),
+		failing, fixture.now.Add(time.Minute),
+	); err == nil || committed {
+		t.Fatalf("CommitHealthy = %v, %v", committed, err)
+	}
+	if _, _, rolledBack, err := RollbackPending(
+		fixture.activationOptions(), "worker exited before update health confirmation",
+		fixture.now.Add(2*time.Minute),
+	); err != nil || !rolledBack {
+		t.Fatalf("RollbackPending = %v, %v", rolledBack, err)
+	}
+	resolved, err := ResolveWorker(fixture.activationOptions())
+	if err != nil || resolved != fixture.fallback {
+		t.Fatalf("resolved worker = %q, %v", resolved, err)
+	}
+}
+
+type failingUpdateStore struct {
+	Store
+}
+
+func (failingUpdateStore) UpdateUpdate(context.Context, Metadata) error {
+	return errors.New("store unavailable")
+}
+
 func TestStageWithoutTrustNeverFetchesArtifact(t *testing.T) {
 	fixture := newUpdateServiceFixture(t)
 	fixture.service.trustedRoot = nil
