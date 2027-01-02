@@ -30,13 +30,13 @@ var procNtResumeProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResum
 // start creates cmd suspended, assigns it to a Job Object that kills every
 // process in it when terminated or when multirunner exits, and only then
 // resumes it. Nothing can run, so nothing can spawn, outside the job.
-func (windowsProcessOps) start(cmd *exec.Cmd) (processGroup, error) {
+func (windowsProcessOps) start(cmd *exec.Cmd) (processGroup, processIdentity, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED,
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create job object: %w", err)
+		return nil, processIdentity{}, fmt.Errorf("create job object: %w", err)
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -44,16 +44,16 @@ func (windowsProcessOps) start(cmd *exec.Cmd) (processGroup, error) {
 		// #nosec G103 -- x/sys/windows requires this documented structure pointer.
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("configure job object: %w", err)
+		return nil, processIdentity{}, fmt.Errorf("configure job object: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = windows.CloseHandle(job)
-		return nil, err
+		return nil, processIdentity{}, err
 	}
 	pid, err := processID(cmd.Process.Pid)
 	if err != nil {
 		_ = windows.CloseHandle(job)
-		return nil, err
+		return nil, processIdentity{}, err
 	}
 	const processSuspendResume = 0x0800
 	process, err := windows.OpenProcess(
@@ -61,20 +61,34 @@ func (windowsProcessOps) start(cmd *exec.Cmd) (processGroup, error) {
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("open runner process: %w", err)
+		return nil, processIdentity{}, fmt.Errorf("open runner process: %w", err)
 	}
 	defer windows.CloseHandle(process)
 	if err := windows.AssignProcessToJobObject(job, process); err != nil {
 		_ = windows.TerminateProcess(process, 1)
 		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("assign runner to job object: %w", err)
+		return nil, processIdentity{}, fmt.Errorf("assign runner to job object: %w", err)
+	}
+	// Identify while suspended: a runner that exits right after resuming is
+	// already gone from the process table by the time anyone looks.
+	identity, found, err := windowsProcessOps{}.identify(cmd.Process.Pid)
+	if err == nil && !found {
+		err = errors.New("process is not in the system process table")
+	}
+	if err == nil && (identity.startTime == 0 || identity.imageName == "") {
+		err = errors.New("process identity is incomplete")
+	}
+	if err != nil {
+		_ = windows.TerminateJobObject(job, 1)
+		_ = windows.CloseHandle(job)
+		return nil, processIdentity{}, fmt.Errorf("identify runner process: %w", err)
 	}
 	if status, _, _ := procNtResumeProcess.Call(uintptr(process)); status != 0 {
 		_ = windows.TerminateJobObject(job, 1)
 		_ = windows.CloseHandle(job)
-		return nil, fmt.Errorf("resume runner process: NTSTATUS 0x%x", status)
+		return nil, processIdentity{}, fmt.Errorf("resume runner process: NTSTATUS 0x%x", status)
 	}
-	return &jobGroup{job: job}, nil
+	return &jobGroup{job: job}, identity, nil
 }
 
 // runningAsLocalSystem reports whether this process runs as NT AUTHORITY\SYSTEM.

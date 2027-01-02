@@ -48,6 +48,10 @@ type Scaler struct {
 	wake            chan struct{}
 	demandWG        sync.WaitGroup
 	runnerWG        sync.WaitGroup
+	// freed wakes the poller when a runner releases its slot, so work queued
+	// after the last poll starts now rather than on the next poll tick.
+	freed     chan struct{}
+	refillGap time.Duration // 0 = defaultRefillGap
 }
 
 type state struct {
@@ -87,6 +91,7 @@ func New(ctx context.Context, launchers []*pool.Launcher, gh github.ClientProvid
 		inflight:        make(map[string]struct{}),
 		recent:          make(map[string]struct{}),
 		wake:            make(chan struct{}, 1),
+		freed:           make(chan struct{}, 1),
 	}
 	scaler.resolveMetadata = func(
 		ctx context.Context, client *github.Client, job github.QueuedJob,
@@ -330,6 +335,10 @@ func (s *Scaler) tryLaunch(st *state, job github.QueuedJob) bool {
 			s.demandMu.Unlock()
 			<-st.sem
 			s.signalDemand()
+			select {
+			case s.freed <- struct{}{}:
+			default:
+			}
 			if err != nil && !errors.Is(err, pool.ErrProvisioningPaused) && ctx.Err() == nil {
 				s.logger.Error("runner failed", "pool", st.l.Name(), "err", err)
 			}
@@ -495,15 +504,36 @@ func (s *Scaler) revalidateDemand(ctx context.Context, job github.QueuedJob) (gi
 func (s *Scaler) pollLoop(ctx context.Context) {
 	t := time.NewTicker(s.pollEvery)
 	defer t.Stop()
+	gap := s.refillGap
+	if gap <= 0 {
+		gap = defaultRefillGap
+	}
+	last := time.Now() // RunPrepared reconciled just before starting this loop
+	var deferred <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.reconcile()
+		case <-deferred:
+		case <-s.freed:
+			// A runner that fails at once frees its slot at once; space these
+			// refills so a broken launch can't loop on the GitHub API.
+			if wait := gap - time.Since(last); wait > 0 {
+				if deferred == nil {
+					deferred = time.After(wait)
+				}
+				continue
+			}
 		}
+		deferred = nil
+		last = time.Now()
+		s.reconcile()
 	}
 }
+
+// defaultRefillGap is the minimum spacing between reconciles a freed slot triggers.
+const defaultRefillGap = 5 * time.Second
 
 // reconcile queries queued work (repo/repos scope) and tops up runners to capacity.
 // Each job carries the client for the repo that queued it, so the runner is

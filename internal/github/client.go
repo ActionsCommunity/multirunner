@@ -27,6 +27,7 @@ type Client struct {
 	scope          config.Scope
 	owner          string // org name, repo owner, or enterprise slug
 	repo           string // only for repo scope
+	jobCache       jobListCache
 }
 
 var ErrJobInactive = errors.New("workflow job is no longer queued")
@@ -106,33 +107,32 @@ func authHTTPClient(ctx context.Context, gh config.GitHub, auth config.Auth) (*h
 		return nil, err
 	}
 
-	if auth.PAT != "" {
-		return &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: &patTransport{token: auth.PAT, base: http.DefaultTransport, origin: origin},
-		}, nil
-	}
-
-	if auth.IsDeviceApp() {
+	var base http.RoundTripper
+	switch {
+	case auth.PAT != "":
+		base = &patTransport{token: auth.PAT, base: http.DefaultTransport, origin: origin}
+	case auth.IsDeviceApp():
 		tr, err := newDeviceTransport(gh, auth, origin)
 		if err != nil {
 			return nil, err
 		}
-		return &http.Client{Timeout: 30 * time.Second, Transport: tr}, nil
+		base = tr
+	default:
+		apiBase := "https://api.github.com/"
+		if !isDotCom(gh.URL) {
+			apiBase = strings.TrimRight(gh.URL, "/") + "/api/v3/"
+		}
+		itr, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, auth.AppID, auth.InstallationID, auth.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("github app key: %w", err)
+		}
+		itr.BaseURL = strings.TrimRight(apiBase, "/")
+		base = &originTransport{base: itr, origin: origin}
 	}
 
-	apiBase := "https://api.github.com/"
-	if !isDotCom(gh.URL) {
-		apiBase = strings.TrimRight(gh.URL, "/") + "/api/v3/"
-	}
-	itr, err := ghinstallation.NewKeyFromFile(http.DefaultTransport, auth.AppID, auth.InstallationID, auth.PrivateKeyPath)
-	if err != nil {
-		return nil, fmt.Errorf("github app key: %w", err)
-	}
-	itr.BaseURL = strings.TrimRight(apiBase, "/")
 	return &http.Client{
 		Timeout:   30 * time.Second,
-		Transport: &originTransport{base: itr, origin: origin},
+		Transport: newETagTransport(base, origin),
 	}, nil
 }
 
@@ -362,6 +362,7 @@ func (c *Client) QueuedWorkflowJobs(ctx context.Context) ([]QueuedJob, error) {
 			opts.Page = resp.NextPage
 		}
 	}
+	c.jobCache.prune(seen)
 	var queued []QueuedJob
 	for _, runID := range runIDs {
 		jobs, err := c.queuedJobsForRun(ctx, runsByID[runID])
@@ -453,11 +454,18 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		return nil, fmt.Errorf("queued workflow run is nil")
 	}
 	runID := run.GetID()
+	updatedAt := run.GetUpdatedAt().Time
+	status := run.GetStatus()
+
+	if cached, ok := c.jobCache.get(runID, updatedAt, status); ok {
+		return buildQueuedJobs(run, cached), nil
+	}
+
 	opts := &github.ListWorkflowJobsOptions{
 		Filter:      "latest",
 		ListOptions: github.ListOptions{PerPage: 100},
 	}
-	var queued []QueuedJob
+	var details []queuedJobDetail
 	for {
 		jobs, resp, err := c.gh.Actions.ListWorkflowJobs(ctx, c.owner, c.repo, runID, opts)
 		if err != nil {
@@ -465,27 +473,7 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		}
 		for _, job := range jobs.Jobs {
 			if job.GetStatus() == "queued" {
-				item := queuedJobMetadata(run)
-				item.Labels = append([]string(nil), job.Labels...)
-				item.JobID = job.GetID()
-				item.JobName = job.GetName()
-				item.JobHTMLURL = job.GetHTMLURL()
-				item.JobStatus = job.GetStatus()
-				item.JobConclusion = job.GetConclusion()
-				if attempt := int(job.GetRunAttempt()); attempt > 0 {
-					item.RunAttempt = attempt
-				}
-				if name := job.GetWorkflowName(); name != "" {
-					item.WorkflowName = name
-				}
-				if branch := job.GetHeadBranch(); branch != "" {
-					item.HeadBranch = branch
-					item.Ref = branch
-				}
-				if sha := job.GetHeadSHA(); sha != "" {
-					item.HeadSHA = sha
-				}
-				queued = append(queued, item)
+				details = append(details, queuedJobDetailFor(job))
 			}
 		}
 		if resp.NextPage == 0 {
@@ -493,7 +481,70 @@ func (c *Client) queuedJobsForRun(ctx context.Context, run *github.WorkflowRun) 
 		}
 		opts.Page = resp.NextPage
 	}
-	return queued, nil
+	c.jobCache.put(runID, updatedAt, status, details)
+	return buildQueuedJobs(run, details), nil
+}
+
+// queuedJobDetail is the job-level data kept for one queued job. The cache
+// stores these so a cache hit carries the same job identity as a fresh list.
+type queuedJobDetail struct {
+	Labels        []string
+	JobID         int64
+	JobName       string
+	JobHTMLURL    string
+	JobStatus     string
+	JobConclusion string
+	RunAttempt    int
+	WorkflowName  string
+	HeadBranch    string
+	HeadSHA       string
+}
+
+func queuedJobDetailFor(job *github.WorkflowJob) queuedJobDetail {
+	return queuedJobDetail{
+		Labels:        append([]string(nil), job.Labels...),
+		JobID:         job.GetID(),
+		JobName:       job.GetName(),
+		JobHTMLURL:    job.GetHTMLURL(),
+		JobStatus:     job.GetStatus(),
+		JobConclusion: job.GetConclusion(),
+		RunAttempt:    int(job.GetRunAttempt()),
+		WorkflowName:  job.GetWorkflowName(),
+		HeadBranch:    job.GetHeadBranch(),
+		HeadSHA:       job.GetHeadSHA(),
+	}
+}
+
+func buildQueuedJobs(run *github.WorkflowRun, details []queuedJobDetail) []QueuedJob {
+	if len(details) == 0 {
+		return nil
+	}
+	base := queuedJobMetadata(run)
+	queued := make([]QueuedJob, len(details))
+	for i, d := range details {
+		item := base
+		item.Labels = append([]string(nil), d.Labels...)
+		item.JobID = d.JobID
+		item.JobName = d.JobName
+		item.JobHTMLURL = d.JobHTMLURL
+		item.JobStatus = d.JobStatus
+		item.JobConclusion = d.JobConclusion
+		if d.RunAttempt > 0 {
+			item.RunAttempt = d.RunAttempt
+		}
+		if d.WorkflowName != "" {
+			item.WorkflowName = d.WorkflowName
+		}
+		if d.HeadBranch != "" {
+			item.HeadBranch = d.HeadBranch
+			item.Ref = d.HeadBranch
+		}
+		if d.HeadSHA != "" {
+			item.HeadSHA = d.HeadSHA
+		}
+		queued[i] = item
+	}
+	return queued
 }
 
 func queuedJobMetadata(run *github.WorkflowRun) QueuedJob {
