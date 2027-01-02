@@ -14,7 +14,6 @@ pools:
     os: linux
     size: 4
     scale_set: multirunner-linux
-    labels: [self-hosted, linux, x64]
     docker:
       host: "unix:///var/run/docker.sock"`;
 ---
@@ -45,8 +44,9 @@ pools:
       <pre data-config-example="scaleset"><code>{scaleSetConfig}</code></pre>
       <p class="config-note">
         One scale set maps to one target and one label set. Pool <code>size</code>
-        is the maximum capacity advertised to GitHub. Target this example with
-        <code>runs-on: multirunner-linux</code>. Use private repositories: on a
+        is the maximum capacity advertised to GitHub. Without explicit
+        <code>labels</code>, the scale-set name is the label, so target this
+        example with <code>runs-on: multirunner-linux</code>. Use private repositories: on a
         public repository, a fork’s pull request can run its workflow code on
         your runner host.
       </p>

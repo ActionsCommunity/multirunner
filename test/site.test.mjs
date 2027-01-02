@@ -26,7 +26,11 @@ test("Pages workflow deploys main with current first-party actions", () => {
   assert.match(workflow, /branches:\s*\[main\]/);
   assert.match(workflow, /run:\s+pnpm install --frozen-lockfile/);
   assert.match(workflow, /actions\/upload-pages-artifact@/);
-  assert.match(workflow, /actions\/deploy-pages@[a-f0-9]+\s+# v5\.0\.1/);
+  assert.match(workflow, /actions\/deploy-pages@[a-f0-9]{40}\b/);
+  for (const [, ref] of workflow.matchAll(/uses:\s+\S+@(\S+)/g)) {
+    assert.match(ref, /^[a-f0-9]{40}$/, `action not pinned to a commit: ${ref}`);
+  }
+  assert.match(workflow, /group: \$\{\{ github\.ref == 'refs\/heads\/main' && 'pages' \|\|/);
   assert.match(workflow, /run:\s+pnpm test/);
   assert.match(workflow, /pages:\s+write/);
   assert.match(workflow, /id-token:\s+write/);
@@ -113,6 +117,12 @@ test("manual renders exact public binary help, and both YAML examples validate o
     .map(([, path, value]) => [path, decode(value)]));
   const examples = [...read("dist/index.html").matchAll(/<pre data-config-example="([^"]+)"[^>]*><code\b[^>]*>([\s\S]*?)<\/code><\/pre>/g)];
   assert.deepEqual(examples.map(([, mode]) => mode).sort(), ["pool", "scaleset"]);
+  for (const [, mode, yaml] of examples.filter(([, mode]) => mode === "scaleset")) {
+    const text = decode(yaml);
+    const name = text.match(/scale_set:\s*(\S+)/)?.[1];
+    const labels = text.match(/labels:\s*\[([^\]]*)\]/)?.[1].split(",").map((label) => label.trim());
+    assert.ok(!labels || labels.includes(name), `${mode} labels must include scale set ${name}`);
+  }
   withCLI((cli, dir) => {
     const help = publicHelp(cli);
     assert.ok(help.some(({path}) => path.join(" ") === "service start"));

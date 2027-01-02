@@ -10,8 +10,10 @@ permissions:
   pages: write
   id-token: write
 
+# Only main shares the deploy queue, so a manual dispatch from another branch
+# cannot replace a pending main deploy before its own jobs are skipped.
 concurrency:
-  group: pages
+  group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('pages-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
