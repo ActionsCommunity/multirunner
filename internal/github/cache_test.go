@@ -7,14 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/google/go-github/v66/github"
+	"github.com/google/go-github/v88/github"
 
 	"github.com/GerardSmit/multirunner/internal/config"
 )
@@ -22,12 +21,11 @@ import (
 func newETagTestClient(t *testing.T, server *httptest.Server, scope config.Scope, owner, repo string) (*Client, *etagTransport) {
 	t.Helper()
 	tr := newETagTransport(http.DefaultTransport, originOf(t, server.URL))
-	ghc := github.NewClient(&http.Client{Transport: tr})
-	base, err := url.Parse(server.URL + "/")
+	baseURL := server.URL + "/"
+	ghc, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: tr}), github.WithURLs(&baseURL, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ghc.BaseURL = base
 	return &Client{gh: ghc, scope: scope, owner: owner, repo: repo}, tr
 }
 
@@ -622,7 +620,7 @@ func TestQueuedWorkflowJobs_SameSecondUpdateNotCached(t *testing.T) {
 	// Job transitions within the same timestamp second without changing run updated_at/status.
 	mu.Lock()
 	jobsETag = `"jobs-v2"`
-	jobs = []map[string]any{{"status": "queued", "labels": []string{"self-hosted", "windows"}}}
+	jobs = []map[string]any{{"id": 7, "status": "queued", "head_branch": "feature", "labels": []string{"self-hosted", "windows"}}}
 	mu.Unlock()
 
 	now = t0.Add(5 * time.Second)
@@ -643,6 +641,10 @@ func TestQueuedWorkflowJobs_SameSecondUpdateNotCached(t *testing.T) {
 	if len(got3) != 1 || got3[0].Labels[1] != "windows" {
 		t.Fatalf("poll 3 jobs = %#v", got3)
 	}
+	// A cache hit must carry the same job identity as the fresh list it replaced.
+	if got3[0].JobID != 7 || got3[0].HeadBranch != "feature" || got3[0].Ref != "feature" {
+		t.Fatalf("poll 3 cache hit lost job identity: %#v", got3[0])
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -655,7 +657,7 @@ func TestJobCacheRefreshesNewQueuedRunsDuringFanout(t *testing.T) {
 	updated := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	now := updated.Add(5 * time.Second)
 	cache := jobListCache{now: func() time.Time { return now }}
-	cache.put(101, updated, "queued", [][]string{{"linux"}})
+	cache.put(101, updated, "queued", []queuedJobDetail{{Labels: []string{"linux"}}})
 	cache.put(102, updated, "queued", nil)
 	cache.put(103, updated, "in_progress", nil)
 	now = now.Add(9 * time.Second)
@@ -781,9 +783,11 @@ func TestClient_CachingConcurrentRaceSafety(t *testing.T) {
 
 	// Use tiny cache capacities to stress concurrent LRU eviction + reads/writes.
 	tr := newETagTransportWithLimits(http.DefaultTransport, originOf(t, srv.URL), 4, 4096, 8192)
-	ghc := github.NewClient(&http.Client{Transport: tr})
-	base, _ := url.Parse(srv.URL + "/")
-	ghc.BaseURL = base
+	baseURL := srv.URL + "/"
+	ghc, err := github.NewClient(github.WithHTTPClient(&http.Client{Transport: tr}), github.WithURLs(&baseURL, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := &Client{gh: ghc, scope: config.ScopeRepo, owner: "octo", repo: "hello"}
 	c.jobCache.maxEntries = 3
 

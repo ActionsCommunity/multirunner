@@ -362,10 +362,10 @@ type jobListCacheEntry struct {
 	updatedAt time.Time
 	status    string
 	expiresAt time.Time
-	labels    [][]string // immutable once stored
+	jobs      []queuedJobDetail // immutable once stored
 }
 
-// jobListCache caches queued job label sets per workflow run keyed by
+// jobListCache caches queued job details per workflow run keyed by
 // (runID, run.UpdatedAt, run.Status) with a TTL and bounded LRU size. Its zero
 // value is ready to use.
 type jobListCache struct {
@@ -398,7 +398,7 @@ func (c *jobListCache) capLimit() int {
 	return defaultJobCacheMaxEntries
 }
 
-func (c *jobListCache) get(runID int64, updatedAt time.Time, status string) ([][]string, bool) {
+func (c *jobListCache) get(runID int64, updatedAt time.Time, status string) ([]queuedJobDetail, bool) {
 	if updatedAt.IsZero() {
 		return nil, false
 	}
@@ -418,10 +418,10 @@ func (c *jobListCache) get(runID int64, updatedAt time.Time, status string) ([][
 		return nil, false
 	}
 	c.lru.MoveToFront(elem)
-	return entry.labels, true
+	return entry.jobs, true
 }
 
-func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labels [][]string) {
+func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, jobs []queuedJobDetail) {
 	if updatedAt.IsZero() {
 		return
 	}
@@ -431,7 +431,7 @@ func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labe
 	if now.Sub(updatedAt) < defaultJobCacheSettleWindow {
 		return
 	}
-	cloned := cloneLabelSets(labels)
+	cloned := cloneJobDetails(jobs)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
@@ -450,7 +450,7 @@ func (c *jobListCache) put(runID int64, updatedAt time.Time, status string, labe
 		updatedAt: updatedAt,
 		status:    status,
 		expiresAt: now.Add(ttl),
-		labels:    cloned,
+		jobs:      cloned,
 	}
 	if existing, ok := c.entries[runID]; ok {
 		existing.Value = entry
@@ -486,13 +486,14 @@ func (c *jobListCache) prune(active map[int64]struct{}) {
 	}
 }
 
-func cloneLabelSets(in [][]string) [][]string {
+func cloneJobDetails(in []queuedJobDetail) []queuedJobDetail {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([][]string, len(in))
-	for i, s := range in {
-		out[i] = append([]string(nil), s...)
+	out := make([]queuedJobDetail, len(in))
+	for i, d := range in {
+		d.Labels = append([]string(nil), d.Labels...)
+		out[i] = d
 	}
 	return out
 }
