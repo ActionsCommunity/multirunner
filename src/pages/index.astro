@@ -126,6 +126,7 @@ pools:
           <code>config.yaml</code> and replace the owner and repository. Supply a
           PAT authorized to administer that repository’s runners.
         </p>
+        <p><strong>Use self-hosted runners with private repositories.</strong> On a public repository, a pull request from a fork can run its own workflow code on your runner host. If you must use a public repository, <a href="https://docs.github.com/actions/how-tos/manage-workflow-runs/approve-runs-from-forks">require approval for fork pull request workflows</a> and keep untrusted jobs off this host.</p>
         <p>Prefer a published binary? Choose the OS and architecture at <a href={`${repoUrl}/releases/latest`}>GitHub Releases</a>. Compare the downloaded executable’s SHA-256 with its entry in <code>SHA256SUMS.txt</code> (use <code>sha256sum</code> on Linux, <code>shasum -a 256</code> on macOS, or <code>Get-FileHash</code> in PowerShell). Rename it to <code>multirunner</code> (or <code>multirunner.exe</code> on Windows), make it executable on Unix, and put it on your PATH. Check that release’s notes and <code>--help</code>; older binaries may not implement the current source features shown here.</p>
         <a class="text-link" href={`${base}operations/`}>Explore configuration and operations</a>
       </div>
