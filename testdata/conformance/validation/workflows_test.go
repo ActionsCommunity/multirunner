@@ -299,6 +299,29 @@ func TestReleaseWorkflowsHardenTagAndBuildInputs(t *testing.T) {
 	}
 }
 
+func TestReleaseConsoleArtifactKeepsEveryCommittedFile(t *testing.T) {
+	t.Parallel()
+	// upload-artifact drops hidden files by default, so the release job's diff
+	// against the committed console would fail on a dotfile inside dist.
+	release := string(readProjectFile(t, ".github", "workflows", "release.yml"))
+	if strings.Contains(workflowSection(t, release, "  console:", "  build:"), "include-hidden-files: true") {
+		return
+	}
+	root := filepath.Join(projectRoot(t), "internal", "consoleui", "dist")
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path != root && strings.HasPrefix(entry.Name(), ".") {
+			t.Errorf("%s is hidden; upload-artifact omits it and the release console diff fails", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReleaseBuildProducesBoundUnsignedSigningRequest(t *testing.T) {
 	t.Parallel()
 	content := string(readProjectFile(t, ".github", "workflows", "release.yml"))

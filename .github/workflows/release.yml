@@ -43,6 +43,7 @@ jobs:
         with:
           name: multirunner-console
           path: internal/consoleui/dist
+          include-hidden-files: true
           if-no-files-found: error
 
   build:
