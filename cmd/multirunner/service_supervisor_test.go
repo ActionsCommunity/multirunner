@@ -559,6 +559,94 @@ func TestUpdateDatabaseBackupRoundTrip(t *testing.T) {
 	}
 }
 
+func TestUpdateDatabaseRestoreRecoversInterruptedAttempt(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "history.db")
+	store, err := history.Open(t.Context(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := store.EnsureOperationalHost(t.Context(), "installation-1", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartHostEpoch(t.Context(), host.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "pre-update.db")
+	if _, err := createUpdateDatabaseBackup(t.Context(), databasePath, backupPath); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a stop after the live database moved aside and before the
+	// staged copy replaced it.
+	rollbackBase := databasePath + ".update-rollback.tmp"
+	if err := os.Rename(databasePath, rollbackBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(databasePath+".update-restore.tmp", []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreUpdateDatabaseBackup(
+		t.Context(), mustOpenFile(t, backupPath), databasePath,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.ValidateBackupDatabase(t.Context(), databasePath, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, leftover := range []string{rollbackBase, databasePath + ".update-restore.tmp"} {
+		if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s remains after recovery: %v", leftover, err)
+		}
+	}
+}
+
+func TestRecoverInterruptedUpdateDatabaseRestore(t *testing.T) {
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(t *testing.T, path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	t.Run("moves originals back when the live database is missing", func(t *testing.T) {
+		databasePath := filepath.Join(t.TempDir(), "history.db")
+		rollbackBase := databasePath + ".update-rollback.tmp"
+		write(t, rollbackBase, "original")
+		write(t, rollbackBase+"-wal", "original-wal")
+		if err := recoverInterruptedUpdateDatabaseRestore(databasePath); err != nil {
+			t.Fatal(err)
+		}
+		if read(t, databasePath) != "original" || read(t, databasePath+"-wal") != "original-wal" {
+			t.Fatal("original database files were not moved back")
+		}
+	})
+	t.Run("removes replaced files when the restored database is live", func(t *testing.T) {
+		databasePath := filepath.Join(t.TempDir(), "history.db")
+		rollbackBase := databasePath + ".update-rollback.tmp"
+		write(t, databasePath, "restored")
+		write(t, rollbackBase+"-shm", "replaced-shm")
+		if err := recoverInterruptedUpdateDatabaseRestore(databasePath); err != nil {
+			t.Fatal(err)
+		}
+		if read(t, databasePath) != "restored" {
+			t.Fatal("live restored database changed")
+		}
+		if _, err := os.Lstat(rollbackBase + "-shm"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("replaced file remains: %v", err)
+		}
+	})
+}
+
 func mustOpenFile(t *testing.T, path string) *os.File {
 	t.Helper()
 	file, err := os.Open(path)

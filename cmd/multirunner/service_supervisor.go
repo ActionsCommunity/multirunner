@@ -378,14 +378,8 @@ func restoreUpdateDatabaseBackup(
 ) error {
 	stagedPath := databasePath + ".update-restore.tmp"
 	rollbackBase := databasePath + ".update-rollback.tmp"
-	for _, path := range []string{
-		stagedPath, rollbackBase, rollbackBase + "-wal", rollbackBase + "-shm",
-	} {
-		if _, err := os.Lstat(path); err == nil {
-			return fmt.Errorf("update database recovery artifact already exists: %s", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if err := recoverInterruptedUpdateDatabaseRestore(databasePath); err != nil {
+		return fmt.Errorf("recover interrupted update database restore: %w", err)
 	}
 	if _, err := input.Seek(0, 0); err != nil {
 		return err
@@ -447,6 +441,46 @@ func restoreUpdateDatabaseBackup(
 	}
 	for _, suffix := range moved {
 		_ = os.Remove(rollbackBase + suffix)
+	}
+	return nil
+}
+
+// recoverInterruptedUpdateDatabaseRestore returns the database files to a
+// consistent state after restoreUpdateDatabaseBackup stopped part way. Moved
+// originals go back when the live database is missing. Otherwise the restored
+// copy is already live, and the replaced files are removed.
+func recoverInterruptedUpdateDatabaseRestore(databasePath string) error {
+	stagedPath := databasePath + ".update-restore.tmp"
+	rollbackBase := databasePath + ".update-rollback.tmp"
+	if err := os.Remove(stagedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err := os.Lstat(databasePath)
+	liveMissing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !liveMissing {
+		return err
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		leftover := rollbackBase + suffix
+		if _, err := os.Lstat(leftover); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if !liveMissing {
+			if err := os.Remove(leftover); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := os.Lstat(databasePath + suffix); err == nil {
+			return fmt.Errorf("conflicting update database recovery artifact: %s", leftover)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Rename(leftover, databasePath+suffix); err != nil {
+			return err
+		}
 	}
 	return nil
 }
