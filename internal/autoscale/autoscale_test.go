@@ -25,6 +25,7 @@ type scalerProvider struct {
 	jobs      []github.QueuedJob
 	queuedErr error
 	calls     atomic.Int32
+	polls     atomic.Int32
 }
 
 func (p *scalerProvider) ClientForSlot(int) *github.Client { return p.client }
@@ -33,6 +34,7 @@ func (p *scalerProvider) ClientFor(string) *github.Client {
 	return p.client
 }
 func (p *scalerProvider) QueuedJobs(context.Context) ([]github.QueuedJob, error) {
+	p.polls.Add(1)
 	return append([]github.QueuedJob(nil), p.jobs...), p.queuedErr
 }
 func (p *scalerProvider) Scope() config.Scope { return config.ScopeRepo }
@@ -42,6 +44,7 @@ type scalerBackend struct {
 	ensures   atomic.Int32
 	seq       atomic.Int32
 	launched  chan *scalerHandle
+	launchErr error
 }
 
 func (*scalerBackend) Name() string                           { return "test" }
@@ -52,6 +55,9 @@ func (b *scalerBackend) EnsureImage(context.Context, string) error {
 	return b.ensureErr
 }
 func (b *scalerBackend) Launch(context.Context, backend.LaunchRequest) (backend.RunnerHandle, error) {
+	if b.launchErr != nil {
+		return nil, b.launchErr
+	}
 	h := &scalerHandle{
 		id:     fmt.Sprintf("runner-%d", b.seq.Add(1)),
 		done:   make(chan struct{}),
@@ -161,6 +167,69 @@ func TestOnQueuedLaunchesManagedRepository(t *testing.T) {
 	}
 	if got := provider.calls.Load(); got != 1 {
 		t.Fatalf("ClientFor calls = %d, want 1", got)
+	}
+}
+
+func TestFreedSlotReconcilesWithoutWaitingForPollTick(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := scalerClient(t)
+	labels := []string{"self-hosted", "linux"}
+	job := github.QueuedJob{Client: client, Repository: "o/r", Labels: labels}
+	provider := &scalerProvider{client: client, jobs: []github.QueuedJob{job, job}}
+	be := &scalerBackend{launched: make(chan *scalerHandle, 2)}
+	launcher := pool.NewLauncher(
+		config.Pool{Name: "linux", OS: "linux", Size: 1, NamePrefix: "mr", Labels: labels},
+		"image", be, provider, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), pool.Hooks{},
+	)
+	s := New(ctx, []*pool.Launcher{launcher}, provider, config.ScopeRepo, 3600,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.refillGap = 50 * time.Millisecond
+	go func() { _ = s.Run(ctx) }()
+
+	var first *scalerHandle
+	select {
+	case first = <-be.launched:
+	case <-time.After(time.Second):
+		t.Fatal("initial reconcile did not launch a runner")
+	}
+	select {
+	case <-be.launched:
+		t.Fatal("a size-1 pool launched a second runner while the first was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	first.complete()
+	select {
+	case h := <-be.launched:
+		h.complete()
+	case <-time.After(2 * time.Second):
+		t.Fatal("freed slot waited for the next poll tick instead of reconciling")
+	}
+}
+
+func TestFailingLaunchesCannotLoopOnTheAPI(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := scalerClient(t)
+	labels := []string{"self-hosted", "linux"}
+	job := github.QueuedJob{Client: client, Repository: "o/r", Labels: labels}
+	provider := &scalerProvider{client: client, jobs: []github.QueuedJob{job}}
+	be := &scalerBackend{launchErr: errors.New("launch failed"), launched: make(chan *scalerHandle, 1)}
+	launcher := pool.NewLauncher(
+		config.Pool{Name: "linux", OS: "linux", Size: 1, NamePrefix: "mr", Labels: labels},
+		"image", be, provider, nil, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), pool.Hooks{},
+	)
+	s := New(ctx, []*pool.Launcher{launcher}, provider, config.ScopeRepo, 3600,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.refillGap = 200 * time.Millisecond
+	go func() { _ = s.Run(ctx) }()
+
+	time.Sleep(time.Second)
+	// The initial reconcile plus at most one refill per gap.
+	if got := provider.polls.Load(); got < 2 || got > 7 {
+		t.Fatalf("polls in 1s with a 200ms refill gap = %d, want 2..7", got)
 	}
 }
 

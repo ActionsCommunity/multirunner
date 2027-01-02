@@ -23,6 +23,10 @@ type Scaler struct {
 	pollEvery time.Duration
 	logger    *slog.Logger
 	baseCtx   context.Context // long-lived launch context (set in Run)
+	// freed wakes the poller when a runner releases its slot, so work queued
+	// behind a full pool starts now rather than on the next poll tick.
+	freed     chan struct{}
+	refillGap time.Duration // 0 = defaultRefillGap
 }
 
 type state struct {
@@ -41,7 +45,7 @@ func New(ctx context.Context, launchers []*pool.Launcher, gh github.ClientProvid
 	}
 	every := time.Duration(pollSec) * time.Second
 	return &Scaler{states: states, gh: gh, scope: scope, pollEvery: every,
-		logger: logger.With("component", "autoscale"), baseCtx: ctx}
+		logger: logger.With("component", "autoscale"), baseCtx: ctx, freed: make(chan struct{}, 1)}
 }
 
 // EnsureImages prepares every pool before a webhook can accept work.
@@ -137,7 +141,13 @@ func (s *Scaler) tryLaunch(st *state, job github.QueuedJob) bool {
 		target := job.Client.Target()
 		s.logger.Info("scaling up", "pool", st.l.Name(), "target", target)
 		go func() {
-			defer func() { <-st.sem }()
+			defer func() {
+				<-st.sem
+				select {
+				case s.freed <- struct{}{}:
+				default:
+				}
+			}()
 			if _, err := st.l.RunJob(s.baseCtx, job); err != nil && s.baseCtx.Err() == nil {
 				s.logger.Error("runner failed", "pool", st.l.Name(), "err", err)
 			}
@@ -151,15 +161,36 @@ func (s *Scaler) tryLaunch(st *state, job github.QueuedJob) bool {
 func (s *Scaler) pollLoop(ctx context.Context) {
 	t := time.NewTicker(s.pollEvery)
 	defer t.Stop()
+	gap := s.refillGap
+	if gap <= 0 {
+		gap = defaultRefillGap
+	}
+	last := time.Now() // RunPrepared reconciled just before starting this loop
+	var deferred <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.reconcile()
+		case <-deferred:
+		case <-s.freed:
+			// A runner that fails at once frees its slot at once; space these
+			// refills so a broken launch can't loop on the GitHub API.
+			if wait := gap - time.Since(last); wait > 0 {
+				if deferred == nil {
+					deferred = time.After(wait)
+				}
+				continue
+			}
 		}
+		deferred = nil
+		last = time.Now()
+		s.reconcile()
 	}
 }
+
+// defaultRefillGap is the minimum spacing between reconciles a freed slot triggers.
+const defaultRefillGap = 5 * time.Second
 
 // reconcile queries queued work (repo/repos scope) and tops up runners to capacity.
 // Each job carries the client for the repo that queued it, so the runner is

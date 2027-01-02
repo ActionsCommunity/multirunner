@@ -33,6 +33,10 @@ func TestHostPoolValidation(t *testing.T) {
 		want   string // "" = valid
 	}{
 		{"allowlisted", nil, ""},
+		{"workspace", func(p *Pool) { p.Host.WorkspaceDir = "E:/build/pool" }, ""},
+		{"relative workspace", func(p *Pool) { p.Host.WorkspaceDir = "../build" }, "absolute"},
+		{"nested workspace", func(p *Pool) { p.Host.WorkspaceDir = "E:/build/pool"; p.Host.RunnerDir = "e:/BUILD" }, "share host directory"},
+		{"workspace contains state", func(p *Pool) { p.Host.WorkspaceDir = "E:/build"; p.Host.StateDir = "e:/BUILD/state" }, "share host directory"},
 		{"unrestricted opt-in", func(p *Pool) {
 			p.Repository, p.Workflows, p.WorkflowEvent, p.WorkflowActor, p.WorkflowRef = "", nil, "", "", ""
 			p.Host.AllowUnrestricted = true

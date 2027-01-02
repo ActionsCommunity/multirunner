@@ -479,6 +479,7 @@ pools:
     workflow_actor: octocat
     workflow_ref: main              # the run's head_branch, not refs/heads/main
     # host:
+    #   workspace_dir: E:\builds\nightly-sync   # optional new directory on a separate disk
     #   runner_dir: D:\multirunner\nightly-sync\runner   # default %LOCALAPPDATA%\multirunner\host\<pool>\runner
     #   state_dir:  D:\multirunner\nightly-sync\state    # records + per-job logs
     #   runner_version: "2.337.0"                       # with runner_sha256
@@ -496,6 +497,11 @@ How it behaves:
 - **A runner that never takes a job is a failure.** `run.cmd` exits 0 even when
   the listener fails to start, so a run whose log never shows `Running job:`
   counts as a failed launch (backoff, `max_consecutive_failures`).
+- **Slow worker starts don't lose jobs.** The runner abandons a job whose
+  worker process doesn't accept it within its IPC timeout (30 s by default),
+  which a busy host can exceed. Host runners get
+  `GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT=300`, the runner's maximum, unless
+  multirunner's own environment already sets it.
 - **Kill stops everything.** The runner starts suspended, is placed in a
   Windows Job Object, and only then resumes, so a kill or shutdown stops every
   process the job started. Shutdown waits for that cleanup.
@@ -515,10 +521,16 @@ How it behaves:
 Use it only for trusted, allowlisted workflows in a private repository. The
 allowlist accepts one `workflow_event` per pool, so a workflow that runs on both
 `schedule` and `workflow_dispatch` needs two host pools. Each pool gets its
-own directories by default; `runner_dir`/`state_dir` must not alias or
-overlap any other host runner/state path, and neither explicit nor default paths
+own directories by default; `runner_dir`, `state_dir` and `workspace_dir` must not alias or
+overlap any other host pool directory, and neither explicit nor default paths
 may use Windows device namespaces (`\\?\` or `\\.\`). A custom `work_folder`
 must also avoid runner-install names such as `bin`, `_diag`, and `run.cmd`.
+
+To separate checkout and build I/O from runner binaries, set `workspace_dir`
+to a new absolute directory dedicated to one pool. MultiRunner creates it
+and checks its ownership marker on reuse. It cleans only the `work_folder`
+child unless `keep_workspace` is set. Omit this option to keep work under
+the versioned runner installation. Drain the pool before changing paths.
 
 ---
 
@@ -600,7 +612,8 @@ behaviour.
   NAT with no extra setup.
 - **`autoscale`** — launch runners on demand up to each pool's `size`:
   - **Polling** (outbound, NAT-safe) — multirunner polls GitHub for queued work
-    and scales up.
+    and scales up. When a runner finishes, it polls again at once, so work
+    queued behind a full pool doesn't wait for the next interval.
   - **Webhook** (low-latency) — set `webhook.listen` to receive `workflow_job`
     events (needs a reachable URL; use a tunnel like smee.io / cloudflared).
     A nonempty `webhook.secret` verifies signatures; an empty one accepts

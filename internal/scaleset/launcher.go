@@ -323,7 +323,7 @@ func (l *Launcher) launchLocked() (err error) {
 		launchCtx,
 		&scaleset.RunnerScaleSetJitRunnerSetting{
 			Name:       name,
-			WorkFolder: l.opts.WorkFolder,
+			WorkFolder: backend.JITWorkFolder(l.be, l.opts.WorkFolder),
 		},
 		l.opts.ScaleSetID,
 	)

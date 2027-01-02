@@ -42,6 +42,10 @@ type Options struct {
 	RunnerDir string
 	// StateDir holds ownership records, PID records and per-job logs.
 	StateDir string
+	// WorkspaceDir optionally isolates job I/O from the runner installation.
+	WorkspaceDir string
+	// WorkFolder identifies the configured child during recordless recovery.
+	WorkFolder string
 	// RunnerVersion and RunnerSHA256 pin the actions/runner release. Empty uses
 	// the embedded image manifest; a custom version requires its SHA256.
 	RunnerVersion string
@@ -84,8 +88,10 @@ type processIdentity struct {
 
 // processOps is the platform process control the backend needs; tests replace it.
 type processOps interface {
-	// start starts cmd so that kill() terminates its whole process tree.
-	start(cmd *exec.Cmd) (processGroup, error)
+	// start starts cmd so that kill() terminates its whole process tree, and
+	// returns the identity captured before cmd could run, so a runner that
+	// exits immediately is still identified.
+	start(cmd *exec.Cmd) (processGroup, processIdentity, error)
 	alive(pid int) (bool, error)
 	// identify identifies a running process across PID reuse without opening it.
 	identify(pid int) (id processIdentity, found bool, err error)
@@ -187,7 +193,10 @@ func (b *Backend) runnerRoot() string {
 // creating them. doctor relies on backend pings being read-only; startup creates
 // the runner directory in EnsureImage and the state directory in Launch.
 func (b *Backend) Ping(ctx context.Context) error {
-	for _, dir := range []string{b.opt.RunnerDir, b.opt.StateDir} {
+	for _, dir := range []string{b.opt.RunnerDir, b.opt.StateDir, b.opt.WorkspaceDir} {
+		if dir == "" {
+			continue
+		}
 		if err := reachableDirectoryPath(dir); err != nil {
 			return fmt.Errorf("host backend directory %s: %w", dir, err)
 		}
@@ -355,7 +364,7 @@ func (b *Backend) Launch(ctx context.Context, req backend.LaunchRequest) (backen
 	cmd.Env = hostEnv(os.Environ(), req.Env, b.opt.StripEnvNames, b.opt.StripEnvValues)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	group, err := b.proc.start(cmd)
+	group, identity, err := b.proc.start(cmd)
 	if err != nil {
 		_ = logFile.Close()
 		if cmd.Process != nil {
@@ -369,19 +378,9 @@ func (b *Backend) Launch(ctx context.Context, req backend.LaunchRequest) (backen
 	record.PID = cmd.Process.Pid
 	// Recovery only kills a PID whose start time and image name still match, so
 	// a runner without a known identity is not allowed to run at all.
-	identity, found, err := b.proc.identify(record.PID)
-	if err == nil && !found {
-		err = errors.New("process is not in the system process table")
-	}
-	if err == nil && (identity.startTime == 0 || identity.imageName == "") {
-		err = errors.New("process identity is incomplete")
-	}
-	if err == nil {
-		record.StartTime = identity.startTime
-		record.ImageName = identity.imageName
-		err = writeRunnerRecord(recordPath, record)
-	}
-	if err != nil {
+	record.StartTime = identity.startTime
+	record.ImageName = identity.imageName
+	if err := writeRunnerRecord(recordPath, record); err != nil {
 		_ = group.kill()
 		_ = cmd.Wait()
 		_ = group.close()
@@ -462,7 +461,11 @@ func (b *Backend) CleanupOrphans() error {
 		return errors.Join(errs...)
 	}
 	// No live runner remains: clear stale state even without a record.
-	return b.resetInstall(b.runnerRoot(), "_work", "orphan")
+	name := b.opt.WorkFolder
+	if name == "" {
+		name = "_work"
+	}
+	return b.resetInstall(b.runnerRoot(), name, "orphan")
 }
 
 // hostEnv layers the pool's runner env over the host environment, minus
@@ -483,7 +486,27 @@ func hostEnv(base []string, extra map[string]string, stripNames, stripValues []s
 	for k, v := range extra {
 		out = append(out, k+"="+v)
 	}
+	if !envHasKey(out, channelTimeoutEnv) {
+		out = append(out, channelTimeoutEnv+"="+defaultChannelTimeoutSeconds)
+	}
 	return out
+}
+
+// The runner kills a new worker that has not accepted its job within 30 s, and
+// the job is then left orphaned on GitHub. Host runners share a machine whose
+// load can stall .NET startup past that, so default to the runner's maximum.
+const (
+	channelTimeoutEnv            = "GITHUB_ACTIONS_RUNNER_CHANNEL_TIMEOUT"
+	defaultChannelTimeoutSeconds = "300"
+)
+
+func envHasKey(env []string, key string) bool {
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupFold(m map[string]string, key string) (string, bool) {
@@ -529,7 +552,7 @@ var runnerStateFiles = []string{
 // into the state dir as <archiveAs>.diag (or deleted when archiveAs is empty)
 // so one job can't read another's diagnostics from the install.
 func (b *Backend) resetInstall(root, workFolder, archiveAs string) error {
-	if !portableBaseName(workFolder) {
+	if !ValidWorkFolder(workFolder) {
 		return fmt.Errorf("refusing to reset work folder %q", workFolder)
 	}
 	var errs []error
@@ -548,7 +571,9 @@ func (b *Backend) resetInstall(root, workFolder, archiveAs string) error {
 			errs = append(errs, removeTree(diag))
 		}
 	}
-	if !b.opt.KeepWorkspace {
+	if b.opt.WorkspaceDir != "" {
+		errs = append(errs, b.resetWorkspace(workFolder))
+	} else if !b.opt.KeepWorkspace {
 		errs = append(errs, removeTree(filepath.Join(root, workFolder)))
 	}
 	return errors.Join(errs...)
