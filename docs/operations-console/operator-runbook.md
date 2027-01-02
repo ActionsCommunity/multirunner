@@ -181,6 +181,11 @@ After migration, restore, or update, verify:
   claimed, running, reconciling, or unknown;
 - runner provisioning and active-job accounting remain healthy.
 
+The service records a staged update or restore as succeeded only after the
+console is serving and runner provisioning has kept running for 30 seconds.
+If the worker exits before then, the supervisor rolls back to the previous
+binary and database.
+
 ## Roll back
 
 Rollback immediately when replacement, startup, migration, API/UI

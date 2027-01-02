@@ -1059,3 +1059,60 @@ func TestIsTerminalRejectsNullDevice(t *testing.T) {
 		t.Error("a pipe must not count as a terminal")
 	}
 }
+
+func TestRunUntilHealthConfirmedSkipsConfirmationWhenProvisioningExitsEarly(t *testing.T) {
+	failure := errors.New("provisioning failed")
+	confirmed := false
+	err := runUntilHealthConfirmed(t.Context(), func(context.Context) error {
+		return failure
+	}, func() error {
+		confirmed = true
+		return nil
+	}, time.Hour)
+	if !errors.Is(err, failure) || confirmed {
+		t.Fatalf("err = %v, confirmed = %v", err, confirmed)
+	}
+}
+
+func TestRunUntilHealthConfirmedConfirmsWhileProvisioningRuns(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	running := make(chan struct{})
+	confirmed := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- runUntilHealthConfirmed(ctx, func(runCtx context.Context) error {
+			close(running)
+			<-runCtx.Done()
+			return nil
+		}, func() error {
+			close(confirmed)
+			return nil
+		}, 10*time.Millisecond)
+	}()
+	<-running
+	select {
+	case <-confirmed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup health was not confirmed")
+	}
+	cancel()
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunUntilHealthConfirmedStopsProvisioningWhenConfirmationFails(t *testing.T) {
+	failure := errors.New("commit failed")
+	stopped := false
+	err := runUntilHealthConfirmed(t.Context(), func(runCtx context.Context) error {
+		<-runCtx.Done()
+		stopped = true
+		return nil
+	}, func() error {
+		return failure
+	}, time.Millisecond)
+	if !errors.Is(err, failure) || !stopped {
+		t.Fatalf("err = %v, stopped = %v", err, stopped)
+	}
+}

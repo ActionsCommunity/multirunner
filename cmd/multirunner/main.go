@@ -912,32 +912,11 @@ func runOrchestrator(ctx context.Context, configPath string, interactive, instal
 	if len(launchers) == 0 {
 		return fmt.Errorf("no runnable pools")
 	}
+	var recordStartupHealth func() error
 	if historyRuntime != nil {
 		consoleDegradedReason := ""
 		if err := historyRuntime.StartDiagnostics(cfg, launchers, backends); err != nil {
 			return fmt.Errorf("diagnostics: %w", err)
-		}
-		if handoff, committed, err := restore.CommitHealthy(
-			ctx, cfg.History.DatabasePath, historyRuntime.restoreKey,
-			historyRuntime.store, time.Now(),
-		); err != nil {
-			return fmt.Errorf("commit restored database health: %w", err)
-		} else if committed {
-			logger.Info("restore startup outcome recorded", "state", handoff.State, "restore_id", handoff.ID)
-			payload, marshalErr := json.Marshal(map[string]any{
-				"backup_id": handoff.BackupID, "state": handoff.State,
-				"rollback_reason": handoff.RollbackReason,
-			})
-			if marshalErr != nil {
-				logger.Error("encode restore startup event", "err", marshalErr)
-			} else if _, appendErr := historyRuntime.journal.Append(ctx, operations.EventInput{
-				Type: "restore." + string(handoff.State), EntityType: "restore",
-				EntityID: handoff.ID, Timestamp: time.Now(),
-				ActorKind: operations.ActorSystem, ActorID: "service-supervisor",
-				Payload: payload, CommandID: handoff.CommandID,
-			}); appendErr != nil {
-				logger.Error("append restore startup event", "err", appendErr)
-			}
 		}
 		if err := historyRuntime.StartControls(
 			ctx, launchers, !cfg.Provisioning.IsScaleset(),
@@ -960,30 +939,12 @@ func runOrchestrator(ctx context.Context, configPath string, interactive, instal
 		if optionsErr != nil {
 			return optionsErr
 		}
-		if handoff, committed, err := update.CommitHealthy(
-			ctx, updateOptions, historyRuntime.store, time.Now(),
-		); err != nil {
-			return fmt.Errorf("commit updated application health: %w", err)
-		} else if committed {
-			logger.Info("update startup outcome recorded", "state", handoff.State, "update_id", handoff.ID)
-			payload, marshalErr := json.Marshal(map[string]any{
-				"version": handoff.VersionName, "commit": handoff.Commit,
-				"state": handoff.State, "rollback_reason": handoff.RollbackReason,
-			})
-			if marshalErr != nil {
-				logger.Error("encode update startup event", "err", marshalErr)
-			} else if _, appendErr := historyRuntime.journal.Append(ctx, operations.EventInput{
-				Type: "update." + string(handoff.State), EntityType: "update",
-				EntityID: handoff.ID, Timestamp: time.Now(),
-				ActorKind: operations.ActorSystem, ActorID: "service-supervisor",
-				Payload: payload, CommandID: handoff.CommandID,
-			}); appendErr != nil {
-				logger.Error("append update startup event", "err", appendErr)
-			}
-		}
 		historyRuntime.StartConsole(
 			ctx, consoleDegradedReason, logger.With("component", "console"),
 		)
+		recordStartupHealth = func() error {
+			return recordStartupHealthOutcomes(ctx, cfg, historyRuntime, updateOptions, logger)
+		}
 	}
 
 	logger.Info("orchestrator running", "mode", cfg.Provisioning)
@@ -997,26 +958,119 @@ func runOrchestrator(ctx context.Context, configPath string, interactive, instal
 			}
 		}()
 	}
-	switch {
-	case cfg.Provisioning.IsScaleset():
-		err = runScaleset(ctx, cfg, scaleSetPools, hooks, reportScaleSetState, logger)
-	case cfg.Provisioning.IsAutoscale():
-		var historyObserver webhook.Observer
-		if historyRuntime != nil {
-			historyObserver = historyRuntime.webhook
+	runProvisioning := func(ctx context.Context) error {
+		switch {
+		case cfg.Provisioning.IsScaleset():
+			return runScaleset(ctx, cfg, scaleSetPools, hooks, reportScaleSetState, logger)
+		case cfg.Provisioning.IsAutoscale():
+			var historyObserver webhook.Observer
+			if historyRuntime != nil {
+				historyObserver = historyRuntime.webhook
+			}
+			return runAutoscale(ctx, cfg, ghProvider, launchers, historyObserver, logger)
+		default:
+			pools := make([]*pool.Pool, len(launchers))
+			for i, l := range launchers {
+				pools[i] = pool.NewPool(l, logger)
+			}
+			return pool.NewManager(pools, logger).Run(ctx)
 		}
-		err = runAutoscale(ctx, cfg, ghProvider, launchers, historyObserver, logger)
-	default:
-		pools := make([]*pool.Pool, len(launchers))
-		for i, l := range launchers {
-			pools[i] = pool.NewPool(l, logger)
-		}
-		err = pool.NewManager(pools, logger).Run(ctx)
+	}
+	if recordStartupHealth == nil {
+		err = runProvisioning(ctx)
+	} else {
+		err = runUntilHealthConfirmed(
+			ctx, runProvisioning, recordStartupHealth, startupHealthConfirmationDelay,
+		)
 	}
 	if err != nil {
 		return err
 	}
 	logger.Info("shutdown complete")
+	return nil
+}
+
+// startupHealthConfirmationDelay is how long provisioning must keep running
+// before a staged update or restore is recorded as healthy.
+var startupHealthConfirmationDelay = 30 * time.Second
+
+// runUntilHealthConfirmed runs provisioning and records startup health only
+// after it has stayed up for delay. When provisioning exits first, nothing is
+// recorded, so the supervisor rolls back the unconfirmed update or restore.
+func runUntilHealthConfirmed(
+	ctx context.Context,
+	run func(context.Context) error,
+	confirm func() error,
+	delay time.Duration,
+) error {
+	runtimeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- run(runtimeCtx) }()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+	}
+	if err := confirm(); err != nil {
+		cancel()
+		return errors.Join(err, <-done)
+	}
+	return <-done
+}
+
+func recordStartupHealthOutcomes(
+	ctx context.Context,
+	cfg *config.Config,
+	historyRuntime *historyRuntime,
+	updateOptions update.ActivationOptions,
+	logger *slog.Logger,
+) error {
+	if handoff, committed, err := restore.CommitHealthy(
+		ctx, cfg.History.DatabasePath, historyRuntime.restoreKey,
+		historyRuntime.store, time.Now(),
+	); err != nil {
+		return fmt.Errorf("commit restored database health: %w", err)
+	} else if committed {
+		logger.Info("restore startup outcome recorded", "state", handoff.State, "restore_id", handoff.ID)
+		payload, marshalErr := json.Marshal(map[string]any{
+			"backup_id": handoff.BackupID, "state": handoff.State,
+			"rollback_reason": handoff.RollbackReason,
+		})
+		if marshalErr != nil {
+			logger.Error("encode restore startup event", "err", marshalErr)
+		} else if _, appendErr := historyRuntime.journal.Append(ctx, operations.EventInput{
+			Type: "restore." + string(handoff.State), EntityType: "restore",
+			EntityID: handoff.ID, Timestamp: time.Now(),
+			ActorKind: operations.ActorSystem, ActorID: "service-supervisor",
+			Payload: payload, CommandID: handoff.CommandID,
+		}); appendErr != nil {
+			logger.Error("append restore startup event", "err", appendErr)
+		}
+	}
+	if handoff, committed, err := update.CommitHealthy(
+		ctx, updateOptions, historyRuntime.store, time.Now(),
+	); err != nil {
+		return fmt.Errorf("commit updated application health: %w", err)
+	} else if committed {
+		logger.Info("update startup outcome recorded", "state", handoff.State, "update_id", handoff.ID)
+		payload, marshalErr := json.Marshal(map[string]any{
+			"version": handoff.VersionName, "commit": handoff.Commit,
+			"state": handoff.State, "rollback_reason": handoff.RollbackReason,
+		})
+		if marshalErr != nil {
+			logger.Error("encode update startup event", "err", marshalErr)
+		} else if _, appendErr := historyRuntime.journal.Append(ctx, operations.EventInput{
+			Type: "update." + string(handoff.State), EntityType: "update",
+			EntityID: handoff.ID, Timestamp: time.Now(),
+			ActorKind: operations.ActorSystem, ActorID: "service-supervisor",
+			Payload: payload, CommandID: handoff.CommandID,
+		}); appendErr != nil {
+			logger.Error("append update startup event", "err", appendErr)
+		}
+	}
 	return nil
 }
 
